@@ -7,7 +7,7 @@ import (
 	"sync"
 )
 type Cache struct{
-	mu sync.Mutex
+	mu sync.RWMutex
 	data map[string]string
 }
 var cacheObj Cache = Cache{
@@ -55,7 +55,7 @@ func serveClient(conn net.Conn){
 		cmd, err := readCommand(conn)
 		if err != nil {
 			// no read i.e the client is done with requesting
-			break
+			return
 		}
 		response := executeCommand(cmd)
 		writeResponse(conn, response)
@@ -90,8 +90,8 @@ func executeCommand(cmd string) string {
 		if len(parts) < 2 {
 			return "ERR wrong number of arguments for 'GET'"
 		}
-		cacheObj.mu.Lock()
-		defer cacheObj.mu.Unlock()
+		cacheObj.mu.RLock()
+		defer cacheObj.mu.RUnlock()
 		value, exists := cacheObj.data[parts[1]]
 		if exists {
 			return value
