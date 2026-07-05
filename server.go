@@ -6,13 +6,114 @@ import (
 	"strings"
 	"sync"
 )
-type Cache struct{
-	mu sync.RWMutex
-	data map[string]string
+
+const defaultCapacity = 100
+
+type Node struct{
+	key string
+	value string
+	prev *Node
+	next *Node 
 }
-var cacheObj Cache = Cache{
-	data: make(map[string]string),
+type LRUCache struct{
+	mu  sync.RWMutex
+	capacity int
+	size int 
+	data map[string]*Node
+	head *Node 
+	tail *Node 
 }
+// below is the constructor for above struct
+func NewLRUCache(capacity int) *LRUCache {
+	head := &Node{}
+	tail := &Node{}
+	head.next = tail
+	tail.prev = head
+
+	return &LRUCache{
+		capacity: capacity,
+		size : 0, 
+		data : make(map[string]*Node),
+		head : head,
+		tail : tail,
+	}
+}
+// (->insertion) head - node - node - tail (<- deletion)
+// both head and tail are dummy nodes 
+// (all nodes remain inside them -> no overhead of dealing first node/last node edge cases)
+func (c *LRUCache) addNode (node *Node){
+	after := c.head.next
+	c.head.next = node
+	node.prev = c.head
+
+	node.next = after
+	after.prev = node 
+}
+
+func (c *LRUCache)  deleteNode (node *Node){
+	before := node.prev 
+	after:= node.next 
+
+	before.next = after
+	after.prev = before 
+}
+
+func (c *LRUCache)  Get(key string) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	node, exists := c.data[key]
+	if !exists{
+		return "", false 
+	}
+
+	c.deleteNode(node)
+	c.addNode(node)
+
+	return node.value, true 
+}
+
+func (c *LRUCache) Put(key string, value string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if node, exists := c.data[key]; exists{
+		node.value = value
+		c.deleteNode(node)
+		c.addNode(node)
+		return
+	}
+
+	if c.size >= c.capacity {
+		lru := c.tail.prev 
+		delete(c.data, lru.key)
+		c.deleteNode(lru)
+		c.size--
+	}
+	newNode := &Node{key: key, value: value}
+	c.addNode(newNode)
+	c.data[key] = newNode
+	c.size++
+}
+
+func (c *LRUCache) Del(key string) bool {
+	c.mu.Lock()
+	 defer c.mu.Unlock()
+
+	 node, exists := c.data[key]
+	 if( !exists ){
+		return false
+	 }
+
+	 c.deleteNode(node)
+	 delete(c.data, key)
+	 c.size--
+
+	 return true
+}
+
+var cacheObj *LRUCache = NewLRUCache(defaultCapacity) 
+
 func main() {
 	fmt.Println("TS : Starting the Redis-lite")
 
@@ -81,18 +182,14 @@ func executeCommand(cmd string) string {
 		}
 		key := parts[1]
 		value := parts[2]
-		cacheObj.mu.Lock()
-		defer cacheObj.mu.Unlock()
-		cacheObj.data[key] = value
+		cacheObj.Put(key, value)
 		return "OK"
 
 	case "GET":
 		if len(parts) < 2 {
 			return "ERR wrong number of arguments for 'GET'"
 		}
-		cacheObj.mu.RLock()
-		defer cacheObj.mu.RUnlock()
-		value, exists := cacheObj.data[parts[1]]
+		value, exists := cacheObj.Get(parts[1])
 		if exists {
 			return value
 		}
@@ -102,11 +199,8 @@ func executeCommand(cmd string) string {
 		if len(parts) < 2 {
 			return "ERR wrong number of arguments for 'DEL'"
 		}
-		_, exists := cacheObj.data[parts[1]]
-		if exists {
-			cacheObj.mu.Lock()
-			defer cacheObj.mu.Unlock()
-			delete(cacheObj.data, parts[1])
+		deleted := cacheObj.Del(parts[1])
+		if deleted {
 			return "OK"
 		}
 		return "Key not found"
