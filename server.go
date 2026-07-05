@@ -4,10 +4,15 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 )
-
-var cache = make(map[string]string)
-
+type Cache struct{
+	mu sync.Mutex
+	data map[string]string
+}
+var cacheObj Cache = Cache{
+	data: make(map[string]string),
+}
 func main() {
 	fmt.Println("TS : Starting the Redis-lite")
 
@@ -19,24 +24,15 @@ func main() {
 	fmt.Println("TS : Listening on port 8080...")
 	fmt.Println("TS : Waiting for the client..")
 
-	conn, err := listener.Accept()
-	if err != nil {
-		fmt.Println(err)
-		return
-	}
-	fmt.Println("TS : Client connected..")
-
-	for { // read and reply client until he is sending msgs
-		cmd, err := readCommand(conn)
+	for {
+		conn, err := listener.Accept()
 		if err != nil {
-			// no read i.e the client is done with requesting
-			break
+			fmt.Println(err)
+			continue;
 		}
-		response := executeCommand(cmd)
-		writeResponse(conn, response)
+		fmt.Println("TS : Client connected..")
+		go serveClient(conn)
 	}
-
-	conn.Close()
 }
 
 // readCommand only knows about the socket.
@@ -51,6 +47,19 @@ func readCommand(conn net.Conn) (string, error) {
 	cmd := strings.TrimSpace(string(buffer[:n]))
 	fmt.Println(cmd)
 	return cmd, nil
+}
+
+func serveClient(conn net.Conn){
+	defer conn.Close()
+	for { // read and reply client until he is sending msgs
+		cmd, err := readCommand(conn)
+		if err != nil {
+			// no read i.e the client is done with requesting
+			break
+		}
+		response := executeCommand(cmd)
+		writeResponse(conn, response)
+	}
 }
 
 // executeCommand only knows about Redis logic.
@@ -72,14 +81,18 @@ func executeCommand(cmd string) string {
 		}
 		key := parts[1]
 		value := parts[2]
-		cache[key] = value
+		cacheObj.mu.Lock()
+		defer cacheObj.mu.Unlock()
+		cacheObj.data[key] = value
 		return "OK"
 
 	case "GET":
 		if len(parts) < 2 {
 			return "ERR wrong number of arguments for 'GET'"
 		}
-		value, exists := cache[parts[1]]
+		cacheObj.mu.Lock()
+		defer cacheObj.mu.Unlock()
+		value, exists := cacheObj.data[parts[1]]
 		if exists {
 			return value
 		}
@@ -89,9 +102,11 @@ func executeCommand(cmd string) string {
 		if len(parts) < 2 {
 			return "ERR wrong number of arguments for 'DEL'"
 		}
-		_, exists := cache[parts[1]]
+		_, exists := cacheObj.data[parts[1]]
 		if exists {
-			delete(cache, parts[1])
+			cacheObj.mu.Lock()
+			defer cacheObj.mu.Unlock()
+			delete(cacheObj.data, parts[1])
 			return "OK"
 		}
 		return "Key not found"
@@ -102,7 +117,6 @@ func executeCommand(cmd string) string {
 }
 // writeResponse only knows about the socket.
 // Its job: take a response string -> write it back.
-// It knows nothing about Redis.
 func writeResponse(conn net.Conn, response string) {
 	conn.Write([]byte(response + "\n"))
 }
