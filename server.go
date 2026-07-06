@@ -1,13 +1,18 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"net"
+	"os"
+	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
 )
 
-const defaultCapacity = 100
+const defaultCapacity = 3
+const snapshotFile = "dump.txt"
 
 type Node struct{
 	key string
@@ -56,6 +61,10 @@ func (c *LRUCache)  deleteNode (node *Node){
 
 	before.next = after
 	after.prev = before 
+
+	node.prev = nil
+	node.next = nil
+	// no references, go's GC will automatically clear it.
 }
 
 func (c *LRUCache)  Get(key string) (string, bool) {
@@ -73,7 +82,7 @@ func (c *LRUCache)  Get(key string) (string, bool) {
 	return node.value, true 
 }
 
-func (c *LRUCache) Put(key string, value string) {
+func (c *LRUCache) Set(key string, value string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -112,10 +121,38 @@ func (c *LRUCache) Del(key string) bool {
 	 return true
 }
 
+func loadSnapshot(filename string) error {
+	file, err := os.Open(filename)
+	if err != nil {
+		if os.IsNotExist(err) { // occurs for the first time
+			return nil
+		}
+		return err
+	}
+	defer file.Close()
+
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		executeCommand(line)
+	}
+
+	return scanner.Err()
+}
+
 var cacheObj *LRUCache = NewLRUCache(defaultCapacity) 
 
 func main() {
 	fmt.Println("TS : Starting the Redis-lite")
+
+	if err := loadSnapshot(snapshotFile); err != nil {
+		fmt.Println("Failed to load snapshot:", err)
+	} else {
+		fmt.Println("TS : Snapshot loaded (if one existed)")
+	}
 
 	listener, err := net.Listen("tcp", ":8080")
 	if err != nil {
@@ -125,16 +162,58 @@ func main() {
 	fmt.Println("TS : Listening on port 8080...")
 	fmt.Println("TS : Waiting for the client..")
 
-	for {
-		conn, err := listener.Accept()
-		if err != nil {
-			fmt.Println(err)
-			continue;
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				fmt.Println(err)
+				continue
+			}
+			fmt.Println("TS : Client connected..")
+			go serveClient(conn)
 		}
-		fmt.Println("TS : Client connected..")
-		go serveClient(conn)
+	}()
+
+
+	<-sigChan
+	fmt.Println("\nTS : Shutdown signal received, saving snapshot...")
+	if err := cacheObj.snapshot(snapshotFile); err != nil {
+		fmt.Println("Snapshot failed:", err)
+	} else {
+		fmt.Println("TS : Snapshot saved to", snapshotFile)
 	}
+	os.Exit(0)
 }
+
+// snapshot function
+func (c *LRUCache) snapshot(filename string) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	file, err := os.Create(filename)
+	if(err != nil){
+		return err
+	}
+	defer file.Close()
+
+	writer := bufio.NewWriter(file)
+	defer writer.Flush()
+
+	curr := c.tail.prev
+	for curr != c.head {
+		line := fmt.Sprintf("SET %s %s \n", curr.key, curr.value)
+		_, err := writer.WriteString(line)
+		if err != nil {
+			return err
+		}
+		curr = curr.prev
+	}
+	return nil
+}
+
 
 // readCommand only knows about the socket.
 // Its job: Read -> convert to string -> trim -> return.
@@ -165,6 +244,7 @@ func serveClient(conn net.Conn){
 
 // executeCommand only knows about Redis logic.
 // Its job: take a command string -> return a response string.
+// Ideally command dispatcher is preferred, but here we have only 4 commands, so swith case is fine.
 func executeCommand(cmd string) string {
 	parts := strings.Fields(cmd)
 
@@ -182,7 +262,7 @@ func executeCommand(cmd string) string {
 		}
 		key := parts[1]
 		value := parts[2]
-		cacheObj.Put(key, value)
+		cacheObj.Set(key, value)
 		return "OK"
 
 	case "GET":
