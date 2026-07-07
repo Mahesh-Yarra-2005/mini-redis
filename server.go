@@ -7,119 +7,14 @@ import (
 	"os"
 	"os/signal"
 	"strings"
-	"sync"
 	"syscall"
-)
 
+	"mini-redis/cache"
+)
 const defaultCapacity = 3
 const snapshotFile = "dump.txt"
 
-type Node struct{
-	key string
-	value string
-	prev *Node
-	next *Node 
-}
-type LRUCache struct{
-	mu  sync.RWMutex
-	capacity int
-	size int 
-	data map[string]*Node
-	head *Node 
-	tail *Node 
-}
-// below is the constructor for above struct
-func NewLRUCache(capacity int) *LRUCache {
-	head := &Node{}
-	tail := &Node{}
-	head.next = tail
-	tail.prev = head
-
-	return &LRUCache{
-		capacity: capacity,
-		size : 0, 
-		data : make(map[string]*Node),
-		head : head,
-		tail : tail,
-	}
-}
-// (->insertion) head - node - node - tail (<- deletion)
-// both head and tail are dummy nodes 
-// (all nodes remain inside them -> no overhead of dealing first node/last node edge cases)
-func (c *LRUCache) addNode (node *Node){
-	after := c.head.next
-	c.head.next = node
-	node.prev = c.head
-
-	node.next = after
-	after.prev = node 
-}
-
-func (c *LRUCache)  deleteNode (node *Node){
-	before := node.prev 
-	after:= node.next 
-
-	before.next = after
-	after.prev = before 
-
-	node.prev = nil
-	node.next = nil
-	// no references, go's GC will automatically clear it.
-}
-
-func (c *LRUCache)  Get(key string) (string, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	node, exists := c.data[key]
-	if !exists{
-		return "", false 
-	}
-
-	c.deleteNode(node)
-	c.addNode(node)
-
-	return node.value, true 
-}
-
-func (c *LRUCache) Set(key string, value string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if node, exists := c.data[key]; exists{
-		node.value = value
-		c.deleteNode(node)
-		c.addNode(node)
-		return
-	}
-
-	if c.size >= c.capacity {
-		lru := c.tail.prev 
-		delete(c.data, lru.key)
-		c.deleteNode(lru)
-		c.size--
-	}
-	newNode := &Node{key: key, value: value}
-	c.addNode(newNode)
-	c.data[key] = newNode
-	c.size++
-}
-
-func (c *LRUCache) Del(key string) bool {
-	c.mu.Lock()
-	 defer c.mu.Unlock()
-
-	 node, exists := c.data[key]
-	 if( !exists ){
-		return false
-	 }
-
-	 c.deleteNode(node)
-	 delete(c.data, key)
-	 c.size--
-
-	 return true
-}
+var cacheObj *cache.LRUCache = cache.NewLRUCache(defaultCapacity)
 
 func loadSnapshot(filename string) error {
 	file, err := os.Open(filename)
@@ -143,8 +38,6 @@ func loadSnapshot(filename string) error {
 	return scanner.Err()
 }
 
-var cacheObj *LRUCache = NewLRUCache(defaultCapacity) 
-
 func main() {
 	fmt.Println("TS : Starting the Redis-lite")
 
@@ -163,7 +56,7 @@ func main() {
 	fmt.Println("TS : Waiting for the client..")
 
 	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 
 	go func() {
 		for {
@@ -180,40 +73,13 @@ func main() {
 
 	<-sigChan
 	fmt.Println("\nTS : Shutdown signal received, saving snapshot...")
-	if err := cacheObj.snapshot(snapshotFile); err != nil {
+	if err := cacheObj.Snapshot(snapshotFile); err != nil {
 		fmt.Println("Snapshot failed:", err)
 	} else {
 		fmt.Println("TS : Snapshot saved to", snapshotFile)
 	}
 	os.Exit(0)
 }
-
-// snapshot function
-func (c *LRUCache) snapshot(filename string) error {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
-	file, err := os.Create(filename)
-	if(err != nil){
-		return err
-	}
-	defer file.Close()
-
-	writer := bufio.NewWriter(file)
-	defer writer.Flush()
-
-	curr := c.tail.prev
-	for curr != c.head {
-		line := fmt.Sprintf("SET %s %s \n", curr.key, curr.value)
-		_, err := writer.WriteString(line)
-		if err != nil {
-			return err
-		}
-		curr = curr.prev
-	}
-	return nil
-}
-
 
 // readCommand only knows about the socket.
 // Its job: Read -> convert to string -> trim -> return.
