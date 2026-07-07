@@ -29,14 +29,17 @@ GET name
 DEL name
 ```
 
-*(Currently deployed on Railway. If this ever moves to a different host, this section will be updated.)*
 
 ## Architecture
 
-<img width="2720" height="2304" alt="image" src="https://github.com/user-attachments/assets/f514a806-90b4-4795-9f26-05513c39167b" />
+<img width="2720" height="2224" alt="miniredis_floorplan" src="https://github.com/user-attachments/assets/985ede4c-f650-486f-9bd3-fd08a48f313b" />
 
-Client → TCP server (one goroutine per connection) → command dispatcher → LRU cache
-(hash map + doubly linked list) → snapshot file on shutdown, replayed on startup.
+One process, one main goroutine accepting connections, and one goroutine per connected
+client. Every client goroutine shares the same LRU cache instance (hash map + doubly
+linked list), protected by a mutex so concurrent reads/writes stay safe without blocking
+unrelated clients for longer than a single operation. On shutdown, the cache's state is
+saved to `dump.txt`; on startup, that file is loaded back in before the server starts
+accepting clients again.
 
 ## Features
 
