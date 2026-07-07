@@ -11,7 +11,7 @@ import (
 
 	"mini-redis/cache"
 )
-const defaultCapacity = 3
+const defaultCapacity = 100
 const snapshotFile = "dump.txt"
 
 var cacheObj *cache.LRUCache = cache.NewLRUCache(defaultCapacity)
