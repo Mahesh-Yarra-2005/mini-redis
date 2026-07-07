@@ -1,2 +1,170 @@
-# Redis-lite
-A minimalist Redis clone built from the ground up for learning purposes.
+# MiniRedis
+
+A Redis-inspired, in-memory key-value cache server — built from scratch in Go.
+
+## What it does
+
+MiniRedis is a small TCP server that behaves like a stripped-down Redis. You connect to it,
+send plain-text commands, and it talks back — same idea as the real thing, just built from
+first principles instead of using a library.
+
+It supports the basics: `PING`, `SET`, `GET`, `DEL`. Multiple clients can connect and use it
+at the same time. Under the hood, it's a real LRU cache (not just a plain map), so old keys
+get evicted once it's full — and if the server restarts, it remembers what was in the cache
+before it shut down.
+
+## Try it live
+
+It's actually running right now — connect to it from your own terminal:
+
+```bash
+nc tramway.proxy.rlwy.net 35387
+```
+Then just start typing commands:
+
+```
+PING
+SET name mahesh
+GET name
+DEL name
+```
+
+*(Currently deployed on Railway. If this ever moves to a different host, this section will be updated.)*
+
+## Architecture
+
+<img width="2720" height="2304" alt="image" src="https://github.com/user-attachments/assets/f514a806-90b4-4795-9f26-05513c39167b" />
+
+Client → TCP server (one goroutine per connection) → command dispatcher → LRU cache
+(hash map + doubly linked list) → snapshot file on shutdown, replayed on startup.
+
+## Features
+
+- Real TCP server — handles raw socket connections, not an HTTP wrapper
+- Multiple clients at once, each handled by its own goroutine
+- Thread-safe cache access using mutexes (no race conditions under concurrent load)
+- A proper LRU cache — O(1) get/put/delete, backed by a hash map + doubly linked list,
+  not just a plain map with no eviction
+- Graceful shutdown — catches Ctrl+C / SIGTERM / SIGHUP, saves a snapshot before exiting
+- Persistence — cache state survives a restart (snapshot on shutdown, replay on startup)
+- Clean package structure — cache logic and server logic live in separate Go packages
+
+## Running it locally
+
+Clone the repo and run the server:
+
+```bash
+git clone https://github.com/Mahesh-Yarra-2005/mini-redis.git
+cd mini-redis
+go run server.go
+```
+
+You should see:
+
+```
+TS : Starting the Redis-lite
+TS : Snapshot loaded (if one existed)
+TS : Listening on port 8080...
+```
+
+Then, in another terminal, connect to it. You can either use `nc` directly:
+
+```bash
+nc localhost 8080
+```
+
+Or move into the `client` folder and run the included Go client instead:
+
+```bash
+cd client
+go run client.go
+```
+
+Either way, you can now type commands:
+
+```
+PING
+SET name mahesh
+GET name
+DEL name
+```
+
+Press `Ctrl+C` on the server to shut it down — it'll save a snapshot (`dump.txt`) automatically,
+so the next time you run it, your data comes back.
+
+## Design decisions
+
+A few choices worth explaining, since they were deliberate tradeoffs, not oversights.
+
+**Concurrency, via goroutines.**
+Every client connection is handled by its own goroutine, so multiple clients can talk to
+the server at the same time instead of queuing behind each other.
+
+**Concurrency brings race conditions — solved with a mutex.**
+The moment multiple goroutines can touch the same cache at the same time, you get race
+conditions — two clients could corrupt the underlying map/list if they write to it
+simultaneously. The cache is guarded by a single `RWMutex`, so all reads/writes to it are
+safe. The tradeoff: it's one lock for the whole cache, not per-key, so two clients touching
+completely unrelated keys still briefly block each other. Splitting the keyspace into
+independently locked shards would be the natural next step for heavier concurrent load.
+
+**Persistence — why snapshot, and why not just AOF.**
+There were two real options here: log every write forever (AOF), or periodically save just
+the final state of the cache (snapshot).
+
+Logging every write and replaying all of it on restart has a real cost: if you `SET a 1`,
+then `SET a 2`, then `SET a 3` — 500 times — a full replay redoes all 500 operations just to
+land on the same single value. All that actually matters on restart is the *final* state of
+the cache, not the history of how it got there.
+
+So: snapshotting only the final state avoids that overhead. This works cleanly for a
+*graceful* shutdown, since we know exactly when it's about to happen. But it doesn't help
+against an unexpected crash — anything since the last snapshot is lost.
+
+Real Redis solves this with a hybrid: periodic snapshots (RDB) plus a log of every write
+since the last one (AOF) — giving near-zero data loss either way. Right now, this project
+only implements the snapshot half, taken on graceful shutdown (`Ctrl+C` / `SIGTERM` /
+`SIGHUP`). The AOF half — logging writes between snapshots to also survive a hard crash —
+is a planned next step.
+
+**Ephemeral storage on the current cloud deployment.**
+Persistence is fully implemented and verified locally — restart the server, your data comes
+back. On the current hosting (Railway), the container's filesystem doesn't survive a
+redeploy, so `dump.txt` resets each time new code ships. Attaching a persistent volume (or
+moving to a VM-based host) would close this gap for a production deployment.
+
+## What's next
+
+Things I know are missing, in rough order of priority:
+
+- **AOF alongside snapshotting** — log writes between snapshots so a hard crash loses
+  almost nothing, not just everything since the last graceful shutdown
+- **Sharded locking** — split the keyspace across multiple locks instead of one global
+  mutex, so unrelated keys stop blocking each other
+- **TTL support** — `SET key value EX seconds`, so keys can expire on their own
+- **RESP protocol** — speak Redis's actual wire protocol instead of a custom plain-text
+  one, so real Redis clients (redis-cli, language SDKs) could talk to this directly
+- **Persistent storage on deploy** — attach a volume (or move to a VM) so data survives
+  a redeploy, not just a local restart
+
+  ## What I learned
+
+**Concepts I already knew, and got to actually apply for the first time:**
+- LRU cache design (hash map + doubly linked list) — knew it from DSA practice, this was
+  the first time building it inside a real, running system instead of solving it as an
+  isolated problem
+- Concurrency and race conditions — knew the theory from OS coursework, applied it
+  practically with real concurrent clients hitting shared state
+- Mutexes / locking — same story, theory to first hands-on use in an actual multi-client
+  program
+
+**Genuinely new to me on this project:**
+- Building a TCP server from scratch — sockets, `Accept()`, reading and writing raw bytes
+  over a connection
+- Go itself — goroutines, channels, multiple return values, `defer`, structuring code into
+  packages
+- Graceful shutdown using OS signals (`SIGINT` / `SIGTERM` / `SIGHUP`)
+- Designing snapshot-based persistence — figuring out *when* and *what* to save, not just
+  writing to a file
+- Deploying a backend service — the PaaS model, TCP proxying, and the practical difference
+  between that and managing a VM directly
