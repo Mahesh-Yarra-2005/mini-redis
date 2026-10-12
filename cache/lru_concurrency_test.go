@@ -5,8 +5,7 @@ import (
 	"math/rand/v2"
 	"sync"
 	"testing"
-
-	"mini-redis/cache"
+	"time"
 )
 
 // many goroutines, small cache: races + evictions
@@ -17,7 +16,7 @@ func TestConcurrentAccess(t *testing.T) {
 		capacity   = 20
 		keyspace   = 100
 	)
-	c := cache.NewLRUCache(capacity)
+	c, clk := newTTLCache(capacity)
 	keys := makeKeys(keyspace)
 
 	var wg sync.WaitGroup
@@ -28,7 +27,8 @@ func TestConcurrentAccess(t *testing.T) {
 			r := rand.New(rand.NewPCG(uint64(g), 0))
 			for i := 0; i < opsEach; i++ {
 				k := keys[r.IntN(keyspace)]
-				switch r.IntN(3) {
+				ttl := time.Duration(r.IntN(50)) * time.Millisecond
+				switch r.IntN(7) {
 				case 0:
 					c.Set(k, k)
 				case 1:
@@ -37,11 +37,23 @@ func TestConcurrentAccess(t *testing.T) {
 					}
 				case 2:
 					c.Del(k)
+				case 3:
+					c.SetWithExpiry(k, k, clk.Now().Add(ttl))
+				case 4:
+					c.Expire(k, clk.Now().Add(ttl))
+				case 5:
+					c.Persist(k)
+				case 6:
+					clk.Advance(time.Millisecond)
 				}
 			}
 		}()
 	}
 	wg.Wait()
+
+	if err := c.CheckInvariants(); err != nil {
+		t.Fatal(err)
+	}
 
 	present := 0
 	for _, k := range keys {
