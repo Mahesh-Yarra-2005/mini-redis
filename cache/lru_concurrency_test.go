@@ -1,0 +1,63 @@
+package cache_test
+
+import (
+	"fmt"
+	"math/rand/v2"
+	"sync"
+	"testing"
+
+	"mini-redis/cache"
+)
+
+// many goroutines, small cache: races + evictions
+func TestConcurrentAccess(t *testing.T) {
+	const (
+		goroutines = 50
+		opsEach    = 2000
+		capacity   = 20
+		keyspace   = 100
+	)
+	c := cache.NewLRUCache(capacity)
+	keys := makeKeys(keyspace)
+
+	var wg sync.WaitGroup
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := rand.New(rand.NewPCG(uint64(g), 0))
+			for i := 0; i < opsEach; i++ {
+				k := keys[r.IntN(keyspace)]
+				switch r.IntN(3) {
+				case 0:
+					c.Set(k, k)
+				case 1:
+					if v, ok := c.Get(k); ok && v != k {
+						t.Errorf("Get(%q) = %q; want %q", k, v, k)
+					}
+				case 2:
+					c.Del(k)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	present := 0
+	for _, k := range keys {
+		if _, ok := c.Get(k); ok {
+			present++
+		}
+	}
+	if present > capacity {
+		t.Errorf("%d keys present; capacity is %d", present, capacity)
+	}
+}
+
+func makeKeys(n int) []string {
+	keys := make([]string, n)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("key:%d", i)
+	}
+	return keys
+}
