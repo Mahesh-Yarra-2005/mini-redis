@@ -42,7 +42,7 @@ Design: move command dispatch out of `server.go` into a `server` package. The di
 
 Tradeoffs: more files for a small codebase, in exchange for code that can be tested without a network.
 
-Done: dispatcher unit tests pass for PING, SET, GET, DEL and error cases; behavior over TCP is unchanged.
+Done: dispatcher unit tests pass for PING, SET, GET, DEL and error cases; behavior over TCP is unchanged; `gofmt -l .` is empty.
 
 ## 1.4 RESP parser
 
