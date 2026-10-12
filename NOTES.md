@@ -84,3 +84,36 @@ Check questions:
 1. Why was the global `cacheObj` the thing that blocked testing?
 2. What does listening on port 0 do, and why do the tests use it?
 3. Why must `cache` never import `server`?
+
+## 1.4 RESP parser
+
+Built:
+- `resp/reader.go`: `NewReader(io.Reader)` and `ReadCommand() ([]string, error)`. It reads RESP arrays of bulk strings (what `redis-cli` sends) and inline commands (a plain text line, what `nc` sends). It is not wired into the server yet; that is 1.5.
+- `resp/reader_test.go`: 13 valid inputs, each run twice (whole, and one byte per `Read`), 13 error cases, and two fuzz tests.
+
+The format, for `SET k hello world`:
+```
+*3\r\n            array of 3 elements
+$3\r\nSET\r\n     bulk string, 3 bytes
+$1\r\nk\r\n
+$11\r\nhello world\r\n
+```
+The reader learns how many bytes to expect before reading them. That is length-prefixed framing: it answers "where does this message end?" without scanning for a delimiter, so a value can contain spaces, `\r\n` or any binary byte.
+
+Key decisions:
+- TCP is a byte stream, not a message stream. One `Read` can return half a command or two commands. The parser therefore reads through a `bufio.Reader` and uses `io.ReadFull` for values, which loops until exactly N bytes arrive.
+- Inline commands are still accepted, as in real Redis, so `nc` keeps working. Inline lines are framed by `\n`, so they are safe to split too, but their values cannot contain spaces.
+- Untrusted lengths are capped as in Redis: 64 KB per line, 1M arguments, 512 MB per value. The 64 KB line cap comes for free: the `bufio.Reader` buffer is 64 KB, and `ReadSlice` fails with `ErrBufferFull` on a longer line. The argument slice is preallocated for at most 64 entries, so a header claiming a million arguments does not allocate memory for them upfront.
+- Known limit: each value is allocated at its declared size before the bytes arrive, so a client that claims a 512 MB value and then sends nothing makes the server allocate 512 MB. Real Redis grows the buffer as data arrives. Acceptable for now; noted for later hardening.
+- Error contract: `io.EOF` means the stream ended cleanly between commands. `io.ErrUnexpectedEOF` means it ended mid-command. Anything malformed wraps `ErrProtocol`, so callers check with `errors.Is`. In 1.5 the server replies `-ERR Protocol error` and closes the connection, as Redis does.
+- `readLine` returns a slice into the bufio buffer, which the next read overwrites. Every caller converts or parses it immediately.
+
+Verified:
+- `go test -race ./...` passes.
+- Fuzzing: `FuzzReader` ran 3.8M random byte inputs (no panics, only the three known error kinds) and `FuzzRoundTrip` ran 5.6M random argument pairs (encode then parse always gives the same pair back), 45 seconds each.
+- Mutation check: replacing `io.ReadFull` with a single `Read` fails all 8 split cases that contain array input, plus one truncation case, while the whole-input cases still pass. That is exactly the framing bug in today's server.
+
+Check questions:
+1. Why do the whole-input tests pass with the buggy single `Read`, and only the split tests catch it?
+2. How does the parser know where a value ends if the value itself contains `\r\n`?
+3. Why is a client-supplied length dangerous, and what does the parser do about it?
