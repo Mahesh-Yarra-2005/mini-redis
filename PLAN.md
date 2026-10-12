@@ -70,7 +70,7 @@ Learn: how real clients behave, what pipelining is and why it improves throughpu
 
 Design: no new feature code. We verify with the real `redis-cli` and `redis-benchmark`, fix any gaps found, and record a baseline with the real tool.
 
-Tradeoffs: depends on having Redis tools installed locally (`brew install redis`; neither tool is installed yet).
+Tradeoffs: depends on having Redis tools installed locally (`brew install redis`). The automated test skips when `redis-cli` is missing.
 
 Done: `redis-cli` runs PING/SET/GET/DEL correctly; `redis-benchmark -t set,get` completes without errors; results are in `NOTES.md`.
 

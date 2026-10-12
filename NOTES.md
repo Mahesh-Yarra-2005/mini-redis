@@ -161,3 +161,45 @@ Check questions:
 1. Why flush only when `Buffered() == 0`, and why doesn't that delay a single command's reply?
 2. Why does `Execute` return a `resp.Reply` instead of a string or bytes?
 3. How does the same parser read both a new RESP snapshot and an old `SET k v` snapshot?
+
+## 1.6 redis-cli compatibility and pipelining
+
+Built:
+- `server/rediscli_test.go`: runs the real `redis-cli` against the server for PING, SET with a value containing a space and a newline, GET, DEL and a missing key. It skips itself when `redis-cli` is not installed, so the suite still passes elsewhere.
+- No server code changed: everything worked on the first try.
+
+Tools: `brew install redis` installed `redis-cli` and `redis-benchmark` 8.10.2 (and `redis-server`, which does not start by itself).
+
+Commands to repeat the checks (server running with `go run .`):
+```
+redis-cli -p 8080 PING
+redis-cli -p 8080 SET name "hello world"
+redis-cli -p 8080                                   # interactive prompt
+redis-benchmark -p 8080 -t set,get -n 200000 -c 50 -q
+redis-benchmark -p 8080 -t set,get -n 1000000 -c 50 -P 16 -q
+```
+`-p` is the port (real Redis uses 6379), `-t` the commands to test, `-n` total requests, `-c` parallel clients, `-P` commands per pipeline batch, `-q` summary only.
+
+Findings:
+- On connect, interactive `redis-cli` sends `COMMAND DOCS` (seen by capturing its bytes with `nc -l`). The server replies "unknown command"; `redis-cli` ignores the error and works normally.
+- `redis-benchmark` sends `CONFIG GET` at start and prints "Could not fetch server CONFIG". Harmless.
+- Testing gotcha: driving interactive `redis-cli` from a script hangs, because it asks the terminal for the cursor position (`ESC[6n`) and waits for an answer. `TERM=dumb` disables that line editing.
+
+Results (Apple M1; client and server on the same machine; requests/sec):
+
+| Server | No pipelining | `-P 16` |
+|--------|---------------|---------|
+| MiniRedis | GET 85.5k, SET 88.4k | GET 1.00M, SET 997k |
+| MiniRedis, flushing after every reply | – | GET 450k, SET 438k |
+| Real Redis 8.10.2 | GET 103k, SET 99.7k | GET 924k, SET 712k |
+
+What the numbers say:
+- Without pipelining, every request waits a full network round trip, so throughput is limited by round trips, not by the server. Both servers land near 100k.
+- Pipelining sends 16 commands per round trip, so throughput rises about 11.5 times.
+- The flush-once-per-batch rule from 1.5 is worth about 2.25 times under pipelining: flushing after every reply means one `write` syscall per reply.
+- Do not read "faster than Redis" into this. The benchmark uses one fixed key unless `-r` is given, our cache holds only 100 keys, the benchmark client competes for the same CPU, and real Redis does far more work per command (expiry, memory accounting, statistics, persistence hooks). The useful conclusion is that the protocol layer is not a bottleneck.
+
+Check questions:
+1. Why are both servers stuck near 100k requests/sec without pipelining?
+2. What does the 450k vs 1M result prove about the flush rule?
+3. Why does an independent client catch bugs that our own tests cannot?
