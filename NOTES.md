@@ -117,3 +117,47 @@ Check questions:
 1. Why do the whole-input tests pass with the buggy single `Read`, and only the split tests catch it?
 2. How does the parser know where a value ends if the value itself contains `\r\n`?
 3. Why is a client-supplied length dangerous, and what does the parser do about it?
+
+## 1.5 RESP responses and server integration
+
+Built:
+- `resp/reply.go`: reply types `SimpleString` (`+OK`), `Error` (`-ERR ...`), `Integer` (`:2`), `BulkString` (`$5\r\nhello\r\n`) and `NullBulk` (`$-1`, Redis's "nil"); `Append` to encode a reply, `AppendArray` to encode a command, and `ReadReply` to parse replies (used by the client and tests).
+- `server`: `Execute(args []string) resp.Reply`; the connection loop now reads with `resp.Reader` and writes RESP; `SaveSnapshot` writes RESP; `LoadSnapshot` reads with the same parser.
+- `cache`: `Snapshot` was replaced by `Each`, which visits entries least recent first. The cache no longer knows about files or formats.
+- `client/client.go` sends RESP arrays and prints replies like `redis-cli`.
+
+Command behavior now matches Redis:
+
+| Command | Reply |
+|---------|-------|
+| `PING` | `+PONG` |
+| `PING msg` | bulk `msg` |
+| `SET k v` | `+OK` (exactly 3 args) |
+| `GET k` | bulk value, or `$-1` (nil) if missing |
+| `DEL k1 k2 ...` | integer: how many existed |
+| wrong arg count | `-ERR wrong number of arguments for 'set' command` |
+| unknown | `-ERR unknown command 'FOO'` |
+| malformed bytes | `-ERR protocol error: ...`, then the connection closes |
+
+Command names are case-insensitive; keys and values are not.
+
+Key decisions:
+- Typed replies: `Execute` returns a value, not bytes. Command logic decides what to say; the `resp` package decides how to encode it. Tests compare values, not byte strings. The `Reply` interface has an unexported method, so only `resp`'s own types can be replies: the compiler rejects anything that cannot be encoded.
+- Pipelining flush: replies go into a `bufio.Writer`, flushed only when `Buffered() == 0`, meaning no further command bytes are waiting. A batch of 100 pipelined commands gets one `write` syscall instead of 100. A single command is still flushed immediately, so latency does not suffer.
+- Encoding guarantees framing: `SimpleString` and `Error` must be one line, so `Append` replaces any `\r` or `\n` inside them with spaces. An unknown command name containing a newline cannot corrupt the stream.
+- Layering: the cache only offers `Each`; the server owns the snapshot format. Formats change (RESP now, AOF in Phase 3) without touching the cache.
+- The snapshot keeps the name `dump.txt`. Old plain dumps still load, because `SET k v` lines parse as inline commands.
+- Old bug fixed in passing: the old `Snapshot` ignored the error from `Flush` (it ran in a `defer`), so a failed write could go unnoticed. `SaveSnapshot` returns errors from `Flush` and `Close`.
+- The log line printed for every command was removed: printing on every request would dominate the benchmarks in 1.6.
+
+Verified:
+- `go vet`, `gofmt` and `go test -race -count=2 ./...` are clean.
+- End-to-end tests over TCP: pipelined commands in one write (mixing RESP and inline), a command sent one byte per write, and a protocol error that replies and closes.
+- Snapshot round trip with values containing spaces, `\r\n` and the empty string, plus loading an old-format dump.
+- Manual run: the Go client, `nc` with inline commands, and an old dump loaded at startup.
+- Mutation check: removing the `Flush` after a protocol error fails the protocol-error test.
+
+Check questions:
+1. Why flush only when `Buffered() == 0`, and why doesn't that delay a single command's reply?
+2. Why does `Execute` return a `resp.Reply` instead of a string or bytes?
+3. How does the same parser read both a new RESP snapshot and an old `SET k v` snapshot?

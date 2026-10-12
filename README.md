@@ -5,8 +5,8 @@ A Redis-inspired, in-memory key-value cache server — built from scratch in Go.
 ## What it does
 
 MiniRedis is a small TCP server that behaves like a stripped-down Redis. You connect to it,
-send plain-text commands, and it talks back — same idea as the real thing, just built from
-first principles instead of using a library.
+send commands in RESP (Redis's own wire protocol), and it talks back — same idea as the real
+thing, just built from first principles instead of using a library.
 
 It supports the basics: `PING`, `SET`, `GET`, `DEL`. Multiple clients can connect and use it
 at the same time. Under the hood, it's a real LRU cache (not just a plain map), so old keys
@@ -29,6 +29,9 @@ GET name
 DEL name
 ```
 
+The live deployment still runs the earlier plain-text version; it will be updated to RESP on
+the next redeploy.
+
 
 ## Architecture
 
@@ -44,6 +47,8 @@ accepting clients again.
 ## Features
 
 - Real TCP server — handles raw socket connections, not an HTTP wrapper
+- Speaks RESP, Redis's wire protocol — values can contain spaces, newlines or binary data,
+  pipelined commands are handled correctly, and plain inline commands still work from `nc`
 - Multiple clients at once, each handled by its own goroutine
 - Thread-safe cache access using mutexes (no race conditions under concurrent load)
 - A proper LRU cache — O(1) get/put/delete, backed by a hash map + doubly linked list,
@@ -85,7 +90,7 @@ cd client
 go run client.go
 ```
 
-Either way, you can now type commands:
+Either way, you can now type commands (names are case-insensitive):
 
 ```
 PING
@@ -93,6 +98,10 @@ SET name mahesh
 GET name
 DEL name
 ```
+
+The Go client prints replies the way `redis-cli` does (`OK`, `"mahesh"`, `(integer) 1`,
+`(nil)`). With `nc` you see the raw RESP replies instead, such as `+OK` or `$6` followed by
+`mahesh`.
 
 Press `Ctrl+C` on the server to shut it down — it'll save a snapshot (`dump.txt`) automatically,
 so the next time you run it, your data comes back.
@@ -147,8 +156,6 @@ Things I know are missing, in rough order of priority:
 - **Sharded locking** — split the keyspace across multiple locks instead of one global
   mutex, so unrelated keys stop blocking each other
 - **TTL support** — `SET key value EX seconds`, so keys can expire on their own
-- **RESP protocol** — speak Redis's actual wire protocol instead of a custom plain-text
-  one, so real Redis clients (redis-cli, language SDKs) could talk to this directly
 - **Persistent storage on deploy** — attach a volume (or move to a VM) so data survives
   a redeploy, not just a local restart
 
