@@ -1,8 +1,7 @@
 package cache_test
 
 import (
-	"os"
-	"path/filepath"
+	"reflect"
 	"testing"
 
 	"mini-redis/cache"
@@ -147,24 +146,18 @@ func TestNewLRUCacheRejectsCapacityBelowOne(t *testing.T) {
 	}
 }
 
-func TestSnapshotWritesLeastRecentFirst(t *testing.T) {
+func TestEachVisitsLeastRecentFirst(t *testing.T) {
 	c := cache.NewLRUCache(3)
 	c.Set("a", "1")
 	c.Set("b", "2")
 	c.Set("c", "3")
 	c.Get("a") // recency now a, c, b
 
-	path := filepath.Join(t.TempDir(), "dump.txt")
-	if err := c.Snapshot(path); err != nil {
-		t.Fatal(err)
-	}
-	got, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// replay order rebuilds same recency
-	want := "SET b 2\nSET c 3\nSET a 1\n"
-	if string(got) != want {
-		t.Errorf("snapshot = %q; want %q", got, want)
+	var got []string
+	c.Each(func(k, v string) { got = append(got, k+"="+v) })
+	// snapshot replays in this order: same recency rebuilt
+	want := []string{"b=2", "c=3", "a=1"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Each order = %q; want %q", got, want)
 	}
 }
