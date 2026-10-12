@@ -1,82 +1,103 @@
-# Phase 1: Foundation and protocol
+# Phase 2: Key lifecycle
 
-Outcome: the server speaks RESP, passes a test suite under the race detector, and has a benchmark baseline. `redis-cli` and `redis-benchmark` work against it.
+Outcome: keys can be given a time to live, expire on their own, and keep their expiry across a restart. Commands behave as in Redis, so `redis-cli` works unchanged. Keys without a TTL cost nothing extra.
 
-Known problems this phase fixes:
-- No tests exist.
-- `conn.Read` assumes one command per read. TCP is a byte stream, so pipelined or split commands break.
-- The plain-text protocol splits on spaces, so values containing spaces cannot be stored.
-- Command logic lives in `server.go` behind a global cache variable, which makes it hard to test.
-- `NewLRUCache(0)` followed by `Set` panics: eviction runs on an empty list and unlinks the dummy head node.
-- The snapshot stores `SET key value` lines, so it will break once values can contain spaces or newlines.
+Phase 1's plan is archived in `plans/phase-1.md`.
 
-Each increment lists what to learn first, the design, the tradeoffs, and what done means.
+Commands added in this phase:
 
-## 1.1 Test baseline for the LRU cache
+| Command | Reply |
+|---------|-------|
+| `SET k v EX s` / `PX ms` | `+OK`; key expires after s seconds / ms milliseconds |
+| `SET k v EXAT t` / `PXAT t` | `+OK`; key expires at Unix time t (seconds / milliseconds) |
+| `SET k v` | `+OK`; clears any existing TTL, as in Redis |
+| `EXPIRE k s` / `PEXPIRE k ms` | `:1` if the key exists, `:0` if not; a time of 0 or less deletes the key |
+| `TTL k` / `PTTL k` | remaining seconds / milliseconds; `-1` if no TTL; `-2` if no key |
+| `PERSIST k` | `:1` if a TTL was removed, `:0` otherwise |
 
-Learn: what a unit test is, Go's `testing` package, table-driven tests.
+## Design decisions for the whole phase
 
-Design: add `cache/lru_test.go`. Cover Set/Get/Del, overwrite, eviction order, capacity limit, and that Get refreshes recency.
+These are the choices that shape every increment. Each one is explained in the learn session before it is built.
 
-Tradeoffs: tests written after the code lock in current behavior, including any bugs. We accept that and fix bugs in separate commits.
+- **Absolute expiry time.** Each entry stores the moment it dies (Unix milliseconds), not "seconds remaining". A remaining time would silently extend the key's life every time it is saved and reloaded. Redis does the same.
+- **Zero cost without a TTL.** An expiry of 0 means "never". The clock is only read when an entry actually has an expiry, so plain `GET`/`SET` stay as fast as today.
+- **Injected clock.** The cache reads time through a function it is given (`cache.WithClock`). Tests pass a fake clock and move it forward instantly, so no test sleeps and no test is flaky.
+- **Two ways to expire, as in Redis.** Lazy: every access checks the expiry and treats a dead key as missing. Active: a background sweeper removes dead keys nobody reads, which would otherwise hold memory forever.
+- **Sampling, not a heap, for the sweeper.** Redis samples 20 keys with a TTL, deletes the dead ones, and repeats while more than 25% were dead. A min-heap ordered by expiry time would be exact, but every TTL change would cost O(log n) plus heap bookkeeping, and stale heap entries would need cleanup. Sampling is O(1) per key and bounds the CPU spent per tick; the price is that a dead key can linger briefly, which lazy expiry hides. This is the main design choice to question in the learn session.
+- **Secondary index.** Sampling needs random access to keys that have a TTL, so the cache keeps a second map, `expires`, holding only those keys. Every path that sets, clears, deletes or evicts a key must keep both maps consistent. Redis keeps the same `expires` dictionary.
+- **Recency.** Commands that change a key (`SET`, `EXPIRE`, `PERSIST`) count as a use and refresh its LRU position. `TTL` and `PTTL` only look, as in Redis.
 
-Bug found while reading: capacity below 1 panics on the first `Set`. Fix in its own commit: the constructor rejects capacity below 1 with a clear panic message, because a cache that can hold nothing is a programmer error, not a runtime condition.
+## 2.1 Expiry in the cache, lazy deletion
 
-Done: tests pass; a deliberate bug in `lru.go` makes at least one test fail; the capacity bug has a test and a fix.
+Learn: why TTLs exist (sessions, rate limits, cache freshness); absolute vs relative time; Unix time and milliseconds; wall clock vs monotonic clock; dependency injection of a clock; functional options in Go.
 
-## 1.2 Concurrency test and benchmark baseline
+Design:
+- `Node` gains `expireAt int64` (Unix ms, 0 = never). The cache gains `now func() time.Time` and the `expires` map.
+- `NewLRUCache(capacity, opts...)`, with option `WithClock(func() time.Time)`. Existing callers compile unchanged.
+- New methods: `SetWithExpiry(key, value, at time.Time)`, `Expire(key, at) bool`, `Persist(key) bool`, `ExpireTime(key) (time.Time, bool)` (zero time means no expiry; does not refresh recency).
+- `Set` clears an existing expiry. `Get`, `Del` and the new methods remove a dead key first and then behave as if it were missing. `Del` of a dead key returns false.
 
-Learn: data races, the race detector (`-race`), what a benchmark measures (ns/op, ops/sec).
+Tradeoffs: 8 more bytes per entry; one extra map update for keys with a TTL. Dead keys that are never touched stay in memory until 2.3.
 
-Design: add a test with many goroutines doing mixed Set/Get/Del, and `testing.B` benchmarks for Get, Set and a mixed workload at several goroutine counts.
+Done:
+- Fake-clock tests: a key is readable just before its expiry and gone at it; `Set` clears a TTL; `Expire` and `Persist` return values; `ExpireTime` does not change LRU order; a dead key does not count as present for `Del`.
+- `expires` stays consistent: after random operations, every key in `expires` exists in `data` with a non-zero expiry, and vice versa (checked by a test-only helper or by the concurrency test).
+- `go test -race ./...` clean.
 
-Tradeoffs: benchmark numbers vary by machine and noise. We record them in `NOTES.md` as a baseline for comparison, not as absolute truth.
+## 2.2 TTL commands
 
-Done: `go test -race ./...` is clean; baseline numbers are recorded in `NOTES.md`. There is no earlier baseline, so the "no regression" rule starts applying from 1.3.
+Learn: Redis option parsing (`SET` takes optional arguments in any order); integer parsing and overflow; how Redis reports TTL states with -1 and -2; seconds vs milliseconds rounding.
 
-## 1.3 Testable layout
+Design:
+- `SET` parses `EX`, `PX`, `EXAT`, `PXAT`. All four become one absolute expiry time.
+- New commands `EXPIRE`, `PEXPIRE`, `TTL`, `PTTL`, `PERSIST`, with the replies in the table above.
+- Errors match Redis: a non-number gives `ERR value is not an integer or out of range`; zero or negative in `SET` gives `ERR invalid expire time in 'set' command`; two expiry options or an unknown option gives `ERR syntax error`.
+- `TTL` rounds to the nearest second, as Redis does.
+- The server's clock is the cache's clock, so command tests also use the fake clock.
 
-Learn: packages and dependency direction in Go, why globals hurt testing.
+Tradeoffs: the `Execute` switch grows from 4 to 9 commands. That is the point where a command table (name to handler and argument count) becomes cleaner than a switch. The switch is kept for this increment, and the comment that says "only 4 commands" is updated. A command table can follow as its own refactor if it starts to hurt.
 
-Design: move command dispatch out of `server.go` into a `server` package. The dispatcher takes the cache as a dependency instead of using a global. `main.go` only wires things together. The snapshot loader currently replays lines through the dispatcher, so it moves with it. The run command changes from `go run server.go` to `go run .`, so the README is updated.
+Done:
+- Table tests for every command, option combination and error message.
+- `TestRedisCLI` gains `SET k v EX 100`, `TTL k`, `PERSIST k`.
+- `go test -race ./...` clean.
 
-Tradeoffs: more files for a small codebase, in exchange for code that can be tested without a network.
+## 2.3 Active expiry
 
-Done: dispatcher unit tests pass for PING, SET, GET, DEL and error cases; behavior over TCP is unchanged; `gofmt -l .` is empty.
+Learn: why lazy expiry alone leaks memory; Redis's sampling algorithm and why it is probabilistic; Go's randomized map iteration; `time.Ticker`; goroutine lifecycle and leaks; `context.Context` for cancellation.
 
-## 1.4 RESP parser
+Design:
+- `cache.DeleteExpired(sample int) int`: one round. It looks at up to `sample` keys from `expires` and deletes the dead ones, returning how many it deleted. It takes the lock once per round.
+- `cache.RunExpiry(ctx, interval)`: every `interval` (100 ms, i.e. 10 times a second, as in Redis), run rounds of 20 while more than 25% of the sample was dead, up to a fixed limit of rounds per tick so one tick cannot hold the lock for long. Returns when `ctx` is cancelled.
+- `main.go` creates a context cancelled on shutdown and starts the sweeper before accepting clients.
 
-Learn: how TCP is a stream with no message boundaries, framing, length-prefixed formats, the RESP format.
+Tradeoffs: Go's map iteration starts at a random point but is not a uniform random sample. It is close enough for a heuristic and costs nothing. The lock is held during each round, briefly blocking clients; the round size and round limit bound that pause.
 
-Design: new `resp` package with a reader that parses arrays of bulk strings from a `bufio.Reader`. It handles partial reads and back-to-back commands.
+Done:
+- Fake-clock test: 1,000 keys with a TTL plus 1,000 without; after the clock passes the expiry, repeated `DeleteExpired` calls remove all dead keys and none of the live ones.
+- Test that `RunExpiry` returns promptly after its context is cancelled (no leaked goroutine).
+- `go test -race ./...` clean, including the sweeper running alongside the concurrency test.
 
-Tradeoffs: parsing is harder than `strings.Fields`, but values may now contain any bytes, including spaces and newlines.
+## 2.4 TTL in the snapshot, regression check
 
-Done: table tests cover valid commands, values with spaces, split input, pipelined input and malformed input without panics.
+Learn: why the snapshot must store absolute times; what happens to a key that expired while the server was down; how to compare benchmarks statistically with `benchstat`.
 
-## 1.5 RESP responses and server integration
+Design:
+- `Each` also passes each entry's expiry and skips dead entries.
+- `SaveSnapshot` writes `SET k v PXAT <ms>` for keys with a TTL and plain `SET k v` otherwise. `LoadSnapshot` needs no change: it replays commands, and 2.2 taught `SET` the `PXAT` option.
+- A key whose `PXAT` time passed while the server was down is gone after loading.
+- Benchmarks re-run with `-count 10` and compared with `bench/baseline-1.2.txt` using `benchstat`. Results saved as `bench/phase-2.txt`.
 
-Learn: the five RESP reply types and which command uses which.
+Tradeoffs: none new; the snapshot is still only written at graceful shutdown (crash safety is Phase 3).
 
-Design: a writer for simple strings, errors, integers, bulk strings and null. The server reads with the parser and replies in RESP. The old plain-text path is removed. Command names become case-insensitive and wrong argument counts are rejected, as in Redis (1.3 tests currently pin the opposite). The snapshot is written as RESP commands, so the loader reuses the same parser and values with spaces or newlines survive a restart. An old `dump.txt` still loads, because its `SET k v` lines parse as inline commands.
+Done:
+- Snapshot round trip with a fake clock: a live TTL key keeps the same expiry time; a key past its expiry is not restored; a key without a TTL stays without one.
+- `benchstat` shows no significant regression for `Get`, `Set` and `Mixed` on keys without a TTL.
+- README updated: TTL commands, the two expiry mechanisms, and the "What's next" list.
 
-Tradeoffs: the bundled `client/client.go` and the README examples stop working with raw `nc` text and must be updated. The live Railway demo keeps running the old protocol until it is redeployed in Phase 5.
+## Exit criteria for Phase 2
 
-Done: an end-to-end test starts the server on a random port, sends RESP, and checks replies; a snapshot containing a value with spaces and a newline round-trips.
-
-## 1.6 redis-cli compatibility and pipelining
-
-Learn: how real clients behave, what pipelining is and why it improves throughput.
-
-Design: no new feature code. We verify with the real `redis-cli` and `redis-benchmark`, fix any gaps found, and record a baseline with the real tool.
-
-Tradeoffs: depends on having Redis tools installed locally (`brew install redis`). The automated test skips when `redis-cli` is missing.
-
-Done: `redis-cli` runs PING/SET/GET/DEL correctly; `redis-benchmark -t set,get` completes without errors; results are in `NOTES.md`.
-
-## Exit criteria for Phase 1
-
-- All six increments merged, one branch each.
-- `go vet ./...` and `go test -race ./...` clean.
-- `NOTES.md` has the baseline numbers and a short note per increment.
-- README updated for RESP.
+- All four increments merged, one branch each.
+- `go vet ./...`, `gofmt -l .` and `go test -race ./...` clean.
+- `redis-cli` can run every new command against the server.
+- `NOTES.md` has an entry with check questions per increment.

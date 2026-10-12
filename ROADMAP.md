@@ -7,7 +7,7 @@ Working model: incremental. Each increment goes through learn, design, test, imp
 | Phase | Theme | Increments |
 |-------|-------|------------|
 | 1 | Foundation and protocol | Test baseline, benchmark baseline, testable layout, RESP parser, RESP server, redis-cli compatibility |
-| 2 | Key lifecycle | `SET ... EX`, `EXPIRE`, `TTL`, lazy expiry, active expiry sweeper |
+| 2 | Key lifecycle | Expiry in the cache with lazy deletion, TTL commands (`SET ... EX/PX/EXAT/PXAT`, `EXPIRE`, `TTL`, `PERSIST`), active expiry sweeper, TTL in the snapshot |
 | 3 | Durability | Atomic snapshot (temp file and rename), append-only file, fsync policy, startup replay, crash test |
 | 4 | Concurrency at scale | Sharded locks with per-shard LRU, benchmark comparison against the single lock |
 | 5 | Observability and shipping | `INFO` and `STATS` counters, Dockerfile, GitHub Actions CI, deploy with a persistent volume |
