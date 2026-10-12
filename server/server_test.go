@@ -109,8 +109,8 @@ func TestLoadSnapshotBadCommand(t *testing.T) {
 	}
 }
 
-// startServer serves on a random port, returns a connected client
-func startServer(t *testing.T) net.Conn {
+// serve runs a server on a random port, returns its address
+func serve(t *testing.T) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -118,8 +118,13 @@ func startServer(t *testing.T) net.Conn {
 	}
 	t.Cleanup(func() { ln.Close() })
 	go server.New(cache.NewLRUCache(10)).Serve(ln)
+	return ln.Addr().String()
+}
 
-	conn, err := net.Dial("tcp", ln.Addr().String())
+// startServer serves on a random port, returns a connected client
+func startServer(t *testing.T) net.Conn {
+	t.Helper()
+	conn, err := net.Dial("tcp", serve(t))
 	if err != nil {
 		t.Fatal(err)
 	}
