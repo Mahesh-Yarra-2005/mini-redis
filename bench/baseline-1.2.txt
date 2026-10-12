@@ -1,0 +1,66 @@
+goos: darwin
+goarch: arm64
+pkg: mini-redis/cache
+cpu: Apple M1
+BenchmarkGet       	26019174	        44.60 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGet       	26891282	        45.05 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGet       	26703432	        44.96 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGet       	26732929	        47.55 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGet       	26725486	        45.07 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGet-2     	 9679452	       129.2 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGet-2     	 9948189	       125.5 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGet-2     	 9668380	       124.2 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGet-2     	 9550822	       127.2 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGet-2     	 9913971	       122.4 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGet-4     	 4809554	       250.2 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGet-4     	 4813483	       246.1 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGet-4     	 4830868	       257.8 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGet-4     	 4613582	       258.0 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGet-4     	 4673355	       262.4 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGet-8     	 4612483	       297.4 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGet-8     	 4570442	       269.3 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGet-8     	 4507141	       268.9 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGet-8     	 4557382	       274.1 ns/op	       0 B/op	       0 allocs/op
+BenchmarkGet-8     	 4340541	       261.9 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSet       	 3557938	       281.3 ns/op	      48 B/op	       1 allocs/op
+BenchmarkSet       	 4450743	       336.7 ns/op	      48 B/op	       1 allocs/op
+BenchmarkSet       	 4061808	       262.0 ns/op	      48 B/op	       1 allocs/op
+BenchmarkSet       	 4643846	       261.8 ns/op	      48 B/op	       1 allocs/op
+BenchmarkSet       	 4552996	       260.7 ns/op	      48 B/op	       1 allocs/op
+BenchmarkSet-2     	 5377779	       237.0 ns/op	      25 B/op	       0 allocs/op
+BenchmarkSet-2     	 5374158	       222.7 ns/op	      24 B/op	       0 allocs/op
+BenchmarkSet-2     	 5347249	       223.3 ns/op	      24 B/op	       0 allocs/op
+BenchmarkSet-2     	 4395406	       236.2 ns/op	      25 B/op	       0 allocs/op
+BenchmarkSet-2     	 4864014	       394.1 ns/op	      28 B/op	       0 allocs/op
+BenchmarkSet-4     	 2482671	       548.0 ns/op	      25 B/op	       0 allocs/op
+BenchmarkSet-4     	 2296088	       811.0 ns/op	      29 B/op	       0 allocs/op
+BenchmarkSet-4     	 1420624	       918.6 ns/op	      22 B/op	       0 allocs/op
+BenchmarkSet-4     	 2499568	       649.1 ns/op	      30 B/op	       0 allocs/op
+BenchmarkSet-4     	 2523603	       715.0 ns/op	      27 B/op	       0 allocs/op
+BenchmarkSet-8     	 2551502	       433.2 ns/op	      13 B/op	       0 allocs/op
+BenchmarkSet-8     	 2455944	       496.2 ns/op	      11 B/op	       0 allocs/op
+BenchmarkSet-8     	 3118330	       352.2 ns/op	       8 B/op	       0 allocs/op
+BenchmarkSet-8     	 3337536	       371.8 ns/op	      10 B/op	       0 allocs/op
+BenchmarkSet-8     	 3583164	       360.9 ns/op	       8 B/op	       0 allocs/op
+BenchmarkMixed     	26158266	        44.74 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMixed     	26710664	        44.75 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMixed     	26781927	        44.76 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMixed     	26867876	        44.77 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMixed     	26750882	        44.76 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMixed-2   	 9696626	       123.7 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMixed-2   	 9712231	       123.1 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMixed-2   	 9604510	       124.2 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMixed-2   	 9648483	       123.8 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMixed-2   	 9574273	       124.6 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMixed-4   	 4805360	       249.3 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMixed-4   	 4782374	       250.1 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMixed-4   	 4804826	       248.1 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMixed-4   	 4782440	       249.2 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMixed-4   	 4766634	       278.9 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMixed-8   	 5078094	       434.6 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMixed-8   	 3090049	       379.2 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMixed-8   	 3135248	       324.4 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMixed-8   	 3173709	       423.2 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMixed-8   	 2945820	       390.7 ns/op	       0 B/op	       0 allocs/op
+PASS
+ok  	mini-redis/cache	101.095s

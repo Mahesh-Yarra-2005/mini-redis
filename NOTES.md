@@ -23,3 +23,39 @@ Check questions:
 1. Why does "overwrite does not use a new slot" need a third key to detect the bug it targets?
 2. Why does the snapshot write the least recently used key first?
 3. What is the risk of a test you have never seen fail?
+
+## 1.2 Concurrency test and benchmark baseline
+
+Built:
+- `cache/lru_concurrency_test.go`: 50 goroutines each run 2,000 random Set/Get/Del calls on a cache of capacity 20 over 100 keys, so evictions happen constantly. Afterwards no more than 20 keys may be present.
+- `cache/lru_bench_test.go`: `BenchmarkGet` (all hits), `BenchmarkSet` (keyspace twice the capacity, so most sets evict) and `BenchmarkMixed` (80% get, 20% set).
+- `bench/baseline-1.2.txt`: raw benchmark output, kept so later increments can compare with `benchstat bench/baseline-1.2.txt new.txt`.
+
+Key decisions:
+- Benchmarks use `b.RunParallel`, which runs one goroutine per `GOMAXPROCS`. The goroutine count is varied with `-cpu 1,2,4,8` instead of being hard-coded.
+- Keys are generated before the timer starts, so the benchmark measures the cache, not `fmt.Sprintf`.
+- Each goroutine starts at a random offset so they do not all hit the same key in lockstep.
+- The random generator in the concurrency test is seeded per goroutine, so a failure can be replayed.
+
+Verified:
+- `go test -race -count=3 ./...` passes.
+- Removing the lock from `Get` makes the race detector report 17 data races, so the test does exercise concurrent access.
+
+Baseline (Apple M1, 8 cores, median of 5 runs):
+
+| Benchmark | 1 core | 2 cores | 4 cores | 8 cores |
+|-----------|--------|---------|---------|---------|
+| Get | 45 ns/op | 126 ns/op | 258 ns/op | 269 ns/op |
+| Set | 262 ns/op | 236 ns/op | 715 ns/op | 372 ns/op |
+| Mixed | 45 ns/op | 124 ns/op | 249 ns/op | 391 ns/op |
+
+How to read it: with `RunParallel`, ns/op is wall-clock time divided by total operations across all goroutines. More cores should make it smaller. Here it gets larger: `Get` handles about 22M ops/sec on one core and about 3.7M ops/sec on eight.
+
+Why: every operation takes the same exclusive lock. `Get` cannot use `RLock` because it moves the node to the front of the list, which is a write. So the `RWMutex` gives no read parallelism, and extra cores only add contention, as cores fight over the lock and the cache line holding it. This is the measurement that justifies sharding in Phase 4.
+
+Noise: the Set numbers vary a lot between runs (for example 548 to 811 ns/op at 4 cores), so use them only for rough comparison. Five runs are below the six that `benchstat` needs for a confidence interval; later comparisons should use `-count 10`.
+
+Check questions:
+1. Why does ns/op go up, not down, as cores are added?
+2. Why can't `Get` take a read lock, even though it only reads a value?
+3. Why does the race detector need the concurrency test to find anything?
