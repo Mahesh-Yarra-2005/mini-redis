@@ -7,20 +7,21 @@ import (
 	"sync"
 )
 
-type Node struct{
-	key string
+type Node struct {
+	key   string
 	value string
-	prev *Node
-	next *Node 
+	prev  *Node
+	next  *Node
 }
-type LRUCache struct{
-	mu  sync.RWMutex
+type LRUCache struct {
+	mu       sync.RWMutex
 	capacity int
-	size int 
-	data map[string]*Node
-	head *Node 
-	tail *Node 
+	size     int
+	data     map[string]*Node
+	head     *Node
+	tail     *Node
 }
+
 // below is the constructor for above struct
 func NewLRUCache(capacity int) *LRUCache {
 	// cap < 1: evict on empty list unlinks dummy head
@@ -34,56 +35,57 @@ func NewLRUCache(capacity int) *LRUCache {
 
 	return &LRUCache{
 		capacity: capacity,
-		size : 0, 
-		data : make(map[string]*Node),
-		head : head,
-		tail : tail,
+		size:     0,
+		data:     make(map[string]*Node),
+		head:     head,
+		tail:     tail,
 	}
 }
+
 // (->insertion) head - node - node - tail (<- deletion)
-// both head and tail are dummy nodes 
+// both head and tail are dummy nodes
 // (all nodes remain inside them -> no overhead of dealing first node/last node edge cases)
-func (c *LRUCache) addNode (node *Node){
+func (c *LRUCache) addNode(node *Node) {
 	after := c.head.next
 	c.head.next = node
 	node.prev = c.head
 
 	node.next = after
-	after.prev = node 
+	after.prev = node
 }
 
-func (c *LRUCache)  deleteNode (node *Node){
-	before := node.prev 
-	after:= node.next 
+func (c *LRUCache) deleteNode(node *Node) {
+	before := node.prev
+	after := node.next
 
 	before.next = after
-	after.prev = before 
+	after.prev = before
 
 	node.prev = nil
 	node.next = nil
 	// no references, go's GC will automatically clear it.
 }
 
-func (c *LRUCache)  Get(key string) (string, bool) {
+func (c *LRUCache) Get(key string) (string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	node, exists := c.data[key]
-	if !exists{
-		return "", false 
+	if !exists {
+		return "", false
 	}
 
 	c.deleteNode(node)
 	c.addNode(node)
 
-	return node.value, true 
+	return node.value, true
 }
 
 func (c *LRUCache) Set(key string, value string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if node, exists := c.data[key]; exists{
+	if node, exists := c.data[key]; exists {
 		node.value = value
 		c.deleteNode(node)
 		c.addNode(node)
@@ -91,7 +93,7 @@ func (c *LRUCache) Set(key string, value string) {
 	}
 
 	if c.size >= c.capacity {
-		lru := c.tail.prev 
+		lru := c.tail.prev
 		delete(c.data, lru.key)
 		c.deleteNode(lru)
 		c.size--
@@ -104,18 +106,18 @@ func (c *LRUCache) Set(key string, value string) {
 
 func (c *LRUCache) Del(key string) bool {
 	c.mu.Lock()
-	 defer c.mu.Unlock()
+	defer c.mu.Unlock()
 
-	 node, exists := c.data[key]
-	 if( !exists ){
+	node, exists := c.data[key]
+	if !exists {
 		return false
-	 }
+	}
 
-	 c.deleteNode(node)
-	 delete(c.data, key)
-	 c.size--
+	c.deleteNode(node)
+	delete(c.data, key)
+	c.size--
 
-	 return true
+	return true
 }
 
 // snapshot function
@@ -124,7 +126,7 @@ func (c *LRUCache) Snapshot(filename string) error {
 	defer c.mu.RUnlock()
 
 	file, err := os.Create(filename)
-	if(err != nil){
+	if err != nil {
 		return err
 	}
 	defer file.Close()
@@ -143,4 +145,3 @@ func (c *LRUCache) Snapshot(filename string) error {
 	}
 	return nil
 }
-
