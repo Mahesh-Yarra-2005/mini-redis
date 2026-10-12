@@ -80,21 +80,36 @@ func (r *Reader) readArray(header []byte) ([]string, error) {
 		if err != nil {
 			return nil, midCommand(err)
 		}
-		size, err := parseLength(line, '$', maxBulk)
+		arg, err := r.readBulk(line)
 		if err != nil {
 			return nil, err
 		}
-		// length-prefixed: read exact bytes, so value may hold any byte
-		buf := make([]byte, size+2)
-		if _, err := io.ReadFull(r.br, buf); err != nil {
-			return nil, midCommand(err)
-		}
-		if buf[size] != '\r' || buf[size+1] != '\n' {
-			return nil, fmt.Errorf("%w: bulk string not terminated by CRLF", ErrProtocol)
-		}
-		args = append(args, string(buf[:size]))
+		args = append(args, arg)
 	}
 	return args, nil
+}
+
+// readBulk reads the value after a "$<n>" header.
+func (r *Reader) readBulk(header []byte) (string, error) {
+	size, err := parseLength(header, '$', maxBulk)
+	if err != nil {
+		return "", err
+	}
+	// length-prefixed: read exact bytes, so value may hold any byte
+	buf := make([]byte, size+2)
+	if _, err := io.ReadFull(r.br, buf); err != nil {
+		return "", midCommand(err)
+	}
+	if buf[size] != '\r' || buf[size+1] != '\n' {
+		return "", fmt.Errorf("%w: bulk string not terminated by CRLF", ErrProtocol)
+	}
+	return string(buf[:size]), nil
+}
+
+// Buffered reports bytes already received but not yet parsed.
+// 0 -> no pipelined command waiting.
+func (r *Reader) Buffered() int {
+	return r.br.Buffered()
 }
 
 // parseLength parses "<prefix><n>\r" with 0 <= n <= limit.
