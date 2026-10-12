@@ -59,3 +59,28 @@ Check questions:
 1. Why does ns/op go up, not down, as cores are added?
 2. Why can't `Get` take a read lock, even though it only reads a value?
 3. Why does the race detector need the concurrency test to find anything?
+
+## 1.3 Testable layout
+
+Built:
+- `server.go` was renamed to `main.go`, which now only wires things up: create the cache, create the server, load the snapshot, listen, wait for a signal, save the snapshot.
+- New `server` package. `server/server.go` holds `Server`, `New`, `Execute` (the old `executeCommand`) and `LoadSnapshot`. `server/conn.go` holds `Serve` (the accept loop) and the per-client read/reply loop.
+- `server/server_test.go`: dispatcher tests, snapshot loading tests, and an end-to-end test over a real TCP socket on a random port.
+- `gofmt` applied to every file. The README run command is now `go run .`.
+
+Key decisions:
+- Dependency injection: `Server` receives the cache in `New` instead of reading a global variable. Each test builds its own cache, so tests are isolated and can run in parallel. This is the main reason for the refactor.
+- Dependency direction: `main` imports `server` and `cache`; `server` imports `cache`; `cache` imports nothing from this module. Lower layers never know about higher ones.
+- Characterization tests: the tests pin current behavior, including oddities (commands are case-sensitive, extra arguments are silently ignored). They were written before the move and failed to compile; the refactor is correct because they pass unchanged. 1.5 changes both oddities on purpose.
+- `Serve` takes a `net.Listener` instead of creating one. Tests pass a listener on port 0 (the OS picks a free port), so tests never clash over port 8080.
+- One small behavior change: when the listener is closed, `Serve` now returns. The old loop retried `Accept` forever and would have spun at full CPU.
+
+Verified:
+- `go vet ./...`, `gofmt -l .` and `go test -race -count=3 ./...` are clean.
+- Manual run of the real binary: PING, SET, GET over `nc`, then Ctrl+C, restart, and the key is still there.
+- Benchmarks were not re-run: the `cache` package changed only in formatting, so there is nothing to regress.
+
+Check questions:
+1. Why was the global `cacheObj` the thing that blocked testing?
+2. What does listening on port 0 do, and why do the tests use it?
+3. Why must `cache` never import `server`?

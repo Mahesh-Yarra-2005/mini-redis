@@ -50,7 +50,9 @@ accepting clients again.
   not just a plain map with no eviction
 - Graceful shutdown — catches Ctrl+C / SIGTERM / SIGHUP, saves a snapshot before exiting
 - Persistence — cache state survives a restart (snapshot on shutdown, replay on startup)
-- Clean package structure — cache logic and server logic live in separate Go packages
+- Clean package structure — cache logic (`cache`) and command handling (`server`) live in
+  separate Go packages; `main.go` only wires them together
+- Unit, concurrency and end-to-end tests, run with the race detector (`go test -race ./...`)
 
 ## Running it locally
 
@@ -59,7 +61,7 @@ Clone the repo and run the server:
 ```bash
 git clone https://github.com/Mahesh-Yarra-2005/mini-redis.git
 cd mini-redis
-go run server.go
+go run .
 ```
 
 You should see:

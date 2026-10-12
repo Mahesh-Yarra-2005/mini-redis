@@ -58,7 +58,7 @@ Done: table tests cover valid commands, values with spaces, split input, pipelin
 
 Learn: the five RESP reply types and which command uses which.
 
-Design: a writer for simple strings, errors, integers, bulk strings and null. The server reads with the parser and replies in RESP. The old plain-text path is removed. The snapshot is written as RESP commands, so the loader reuses the same parser and values with spaces or newlines survive a restart. An old `dump.txt` is not loaded.
+Design: a writer for simple strings, errors, integers, bulk strings and null. The server reads with the parser and replies in RESP. The old plain-text path is removed. Command names become case-insensitive and wrong argument counts are rejected, as in Redis (1.3 tests currently pin the opposite). The snapshot is written as RESP commands, so the loader reuses the same parser and values with spaces or newlines survive a restart. An old `dump.txt` is not loaded.
 
 Tradeoffs: the bundled `client/client.go` and the README examples stop working with raw `nc` text and must be updated. The live Railway demo keeps running the old protocol until it is redeployed in Phase 5.
 
