@@ -20,7 +20,7 @@ Commands added in this phase:
 These are the choices that shape every increment. Each one is explained in the learn session before it is built.
 
 - **Absolute expiry time.** Each entry stores the moment it dies (Unix milliseconds), not "seconds remaining". A remaining time would silently extend the key's life every time it is saved and reloaded. Redis does the same.
-- **Zero cost without a TTL.** An expiry of 0 means "never". The clock is only read when an entry actually has an expiry, so plain `GET`/`SET` stay as fast as today.
+- **Near-zero cost without a TTL.** An expiry of 0 means "never". The clock is only read when an entry actually has an expiry. Measured in 2.1: `Get` is unchanged (+0.4 ns); `Set` is about 4.6% slower, because the node grew from 48 to 56 bytes and Go's allocator rounds that up to 64.
 - **Injected clock.** The cache reads time through a function it is given (`cache.WithClock`). Tests pass a fake clock and move it forward instantly, so no test sleeps and no test is flaky.
 - **Two ways to expire, as in Redis.** Lazy: every access checks the expiry and treats a dead key as missing. Active: a background sweeper removes dead keys nobody reads, which would otherwise hold memory forever.
 - **Sampling, not a heap, for the sweeper.** Redis samples 20 keys with a TTL, deletes the dead ones, and repeats while more than 25% were dead. A min-heap ordered by expiry time would be exact, but every TTL change would cost O(log n) plus heap bookkeeping, and stale heap entries would need cleanup. Sampling is O(1) per key and bounds the CPU spent per tick; the price is that a dead key can linger briefly, which lazy expiry hides. This is the main design choice to question in the learn session.

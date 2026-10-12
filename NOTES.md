@@ -203,3 +203,37 @@ Check questions:
 1. Why are both servers stuck near 100k requests/sec without pipelining?
 2. What does the 450k vs 1M result prove about the flush rule?
 3. Why does an independent client catch bugs that our own tests cannot?
+
+## 2.1 Expiry in the cache, lazy deletion
+
+Built:
+- `Node.expireAt` (Unix milliseconds, 0 = never) and a second map, `expires`, holding only keys that have a TTL.
+- `NewLRUCache(capacity, opts...)` with `WithClock(func() time.Time)`; the default clock is `time.Now`.
+- New methods: `SetWithExpiry`, `Expire`, `Persist`, `ExpireTime`. `Set` now clears an existing TTL. `Get`, `Del`, `Expire`, `Persist` and `ExpireTime` delete a dead key on access and then act as if it were missing (lazy expiry). `Each` skips dead keys, so they never reach the snapshot.
+- `cache/export_test.go`: `CheckInvariants`, a test-only method that verifies the list, `data` and `expires` agree.
+- `cache/lru_ttl_test.go`: 11 tests on a fake clock, including 20,000 random operations with an invariant check after each one. The concurrency test now also mixes in TTL operations and checks invariants at the end.
+
+Key decisions:
+- One removal path: every deletion (Del, eviction, lazy expiry, a past expiry) goes through `remove`, which updates the list and both maps together. With two maps, a forgotten `delete` is the classic bug; a single path makes it impossible to forget one place.
+- `setExpiry` is the only code that changes `expireAt`, for the same reason.
+- Boundary: a key is alive at exactly its expiry time and dead 1 ms later, as in Redis (`now > expireAt`).
+- Setting a key with an expiry already in the past stores nothing. Otherwise a dead key could evict a live one when the cache is full.
+- `ExpireTime` only looks and does not refresh recency, but it still takes the write lock, because looking may lazily delete a dead key.
+- `export_test.go` is a standard Go trick: a file in package `cache` ending in `_test.go` is compiled only during tests, so it can expose internals to the black-box tests without exposing them to real callers.
+- Functional options (`opts ...Option`): adding a parameter without breaking existing callers. `cache.NewLRUCache(100)` still compiles.
+
+Performance (investigated, not guessed):
+- The first version made `Get` 7.7% slower for keys without a TTL. `go build -gcflags=-m=2 ./cache` showed why: the new `lookup` and `pastDue` helpers exceeded the compiler's inlining budget (cost 133 and 112, budget 80), so each `Get` paid two function calls.
+- Fixes: callers check `expireAt != 0` before calling `pastDue`; the rare expiry branch moved to `lookupExpiring`; `Get` does the map lookup and the zero check itself; `setExpiry` skips the `expires` map when nothing changes (previously every new key paid a map delete).
+- Result versus before 2.1 (`benchstat`, 8 runs, 1 core): `Get` +0.96% (+0.4 ns), `Set` +4.6% (+12 ns).
+- The remaining `Set` cost is memory: the node grew from 48 to 56 bytes, and Go's allocator serves it from the 64-byte size class, so each key now uses 16 more bytes. Redis avoids this by storing expiry times only in its separate `expires` dictionary; the price there is a second map lookup on every access once any key has a TTL.
+- Known limit: when the cache is full, eviction removes the least recently used key even if dead keys are sitting elsewhere. Active expiry in 2.3 reduces how often that happens.
+
+Verified:
+- `go vet`, `gofmt` and `go test -race -count=3 ./...` are clean.
+- Mutation checks: removing the `expires` cleanup from `remove` fails the invariant tests; changing `>` to `>=` fails the boundary test.
+
+Check questions:
+1. Why does every deletion go through one `remove` function?
+2. Why must `SetWithExpiry` with a past time not insert the key?
+3. Why did adding a small helper function make `Get` slower, and how did the fix avoid it?
