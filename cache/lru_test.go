@@ -134,6 +134,19 @@ func TestDelReportsWhetherKeyExisted(t *testing.T) {
 	}
 }
 
+func TestNewLRUCacheRejectsCapacityBelowOne(t *testing.T) {
+	for _, capacity := range []int{0, -1} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("NewLRUCache(%d) did not panic", capacity)
+				}
+			}()
+			cache.NewLRUCache(capacity)
+		}()
+	}
+}
+
 func TestSnapshotWritesLeastRecentFirst(t *testing.T) {
 	c := cache.NewLRUCache(3)
 	c.Set("a", "1")

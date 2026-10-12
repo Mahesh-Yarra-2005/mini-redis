@@ -23,6 +23,10 @@ type LRUCache struct{
 }
 // below is the constructor for above struct
 func NewLRUCache(capacity int) *LRUCache {
+	// cap < 1: evict on empty list unlinks dummy head
+	if capacity < 1 {
+		panic(fmt.Sprintf("cache: capacity must be at least 1, got %d", capacity))
+	}
 	head := &Node{}
 	tail := &Node{}
 	head.next = tail
