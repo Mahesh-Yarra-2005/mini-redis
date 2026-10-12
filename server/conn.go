@@ -1,10 +1,12 @@
 package server
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"net"
-	"strings"
+
+	"mini-redis/resp"
 )
 
 // Serve accepts clients until ln closes, one goroutine each.
@@ -24,35 +26,30 @@ func (s *Server) Serve(ln net.Listener) error {
 	}
 }
 
-// readCommand only knows about the socket.
-// Its job: Read -> convert to string -> trim -> return.
-func readCommand(conn net.Conn) (string, error) {
-	buffer := make([]byte, 1024)
-	n, err := conn.Read(buffer)
-	if err != nil {
-		fmt.Println(err)
-		return "", err
-	}
-	cmd := strings.TrimSpace(string(buffer[:n]))
-	fmt.Println(cmd)
-	return cmd, nil
-}
-
 func (s *Server) serveClient(conn net.Conn) {
 	defer conn.Close()
+	r := resp.NewReader(conn)
+	w := bufio.NewWriter(conn)
+	var out []byte
+
 	for { // read and reply client until he is sending msgs
-		cmd, err := readCommand(conn)
+		args, err := r.ReadCommand()
 		if err != nil {
+			// garbage in: tell client, then hang up, like Redis
+			if errors.Is(err, resp.ErrProtocol) {
+				w.Write(resp.Append(nil, resp.Error("ERR "+err.Error())))
+				w.Flush()
+			}
 			// no read i.e the client is done with requesting
 			return
 		}
-		response := s.Execute(cmd)
-		writeResponse(conn, response)
+		out = resp.Append(out[:0], s.Execute(args))
+		w.Write(out)
+		// pipelined cmds waiting: batch replies, 1 write per batch
+		if r.Buffered() == 0 {
+			if err := w.Flush(); err != nil {
+				return
+			}
+		}
 	}
-}
-
-// writeResponse only knows about the socket.
-// Its job: take a response string -> write it back.
-func writeResponse(conn net.Conn, response string) {
-	conn.Write([]byte(response + "\n"))
 }

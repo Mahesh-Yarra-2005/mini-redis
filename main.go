@@ -17,8 +17,7 @@ const snapshotFile = "dump.txt"
 func main() {
 	fmt.Println("TS : Starting the Redis-lite")
 
-	cacheObj := cache.NewLRUCache(defaultCapacity)
-	srv := server.New(cacheObj)
+	srv := server.New(cache.NewLRUCache(defaultCapacity))
 
 	if err := srv.LoadSnapshot(snapshotFile); err != nil {
 		fmt.Println("Failed to load snapshot:", err)
@@ -41,7 +40,7 @@ func main() {
 
 	<-sigChan
 	fmt.Println("\nTS : Shutdown signal received, saving snapshot...")
-	if err := cacheObj.Snapshot(snapshotFile); err != nil {
+	if err := srv.SaveSnapshot(snapshotFile); err != nil {
 		fmt.Println("Snapshot failed:", err)
 	} else {
 		fmt.Println("TS : Snapshot saved to", snapshotFile)

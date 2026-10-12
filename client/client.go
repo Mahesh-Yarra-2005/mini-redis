@@ -6,6 +6,8 @@ import (
 	"net"
 	"os"
 	"strings"
+
+	"mini-redis/resp"
 )
 
 func main() {
@@ -19,6 +21,7 @@ func main() {
 	fmt.Println("TC : Connected to the server")
 
 	reader := bufio.NewReader(os.Stdin)
+	replies := resp.NewReader(conn)
 
 	for {
 		fmt.Print("> ")
@@ -27,29 +30,38 @@ func main() {
 			fmt.Println(err)
 			break
 		}
-		input = strings.TrimSpace(input)
-		if input == "" {
+		args := strings.Fields(input)
+		if len(args) == 0 {
 			continue
 		}
 
-		conn.Write([]byte(input))
+		// same wire format redis-cli sends
+		conn.Write(resp.AppendArray(nil, args...))
 
-		response, err := readCommand(conn)
+		reply, err := replies.ReadReply()
 		if err != nil {
 			fmt.Println(err)
 			break
 		}
-		fmt.Println(response)
+		fmt.Println(format(reply))
 	}
 
 	conn.Close()
 }
 
-func readCommand(conn net.Conn) (string, error) {
-	buffer := make([]byte, 1024)
-	n, err := conn.Read(buffer)
-	if err != nil {
-		return "", err
+// format prints replies the way redis-cli does
+func format(r resp.Reply) string {
+	switch v := r.(type) {
+	case resp.SimpleString:
+		return string(v)
+	case resp.Error:
+		return "(error) " + string(v)
+	case resp.Integer:
+		return fmt.Sprintf("(integer) %d", v)
+	case resp.BulkString:
+		return fmt.Sprintf("%q", string(v))
+	case resp.NullBulk:
+		return "(nil)"
 	}
-	return strings.TrimSpace(string(buffer[:n])), nil
+	return fmt.Sprintf("%v", r)
 }

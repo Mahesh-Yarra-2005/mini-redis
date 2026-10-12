@@ -2,10 +2,13 @@ package server
 
 import (
 	"bufio"
+	"fmt"
+	"io"
 	"os"
 	"strings"
 
 	"mini-redis/cache"
+	"mini-redis/resp"
 )
 
 // Server holds state shared by all clients.
@@ -18,6 +21,8 @@ func New(c *cache.LRUCache) *Server {
 	return &Server{cache: c}
 }
 
+// LoadSnapshot replays the snapshot's commands.
+// Same parser as clients: old "SET k v" lines load as inline.
 func (s *Server) LoadSnapshot(filename string) error {
 	file, err := os.Open(filename)
 	if err != nil {
@@ -28,62 +33,91 @@ func (s *Server) LoadSnapshot(filename string) error {
 	}
 	defer file.Close()
 
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.TrimSpace(line) == "" {
-			continue
+	r := resp.NewReader(file)
+	for {
+		args, err := r.ReadCommand()
+		if err == io.EOF {
+			return nil
 		}
-		s.Execute(line)
+		if err != nil {
+			return err
+		}
+		if e, ok := s.Execute(args).(resp.Error); ok {
+			return fmt.Errorf("replaying %q: %s", args[0], e)
+		}
 	}
+}
 
-	return scanner.Err()
+// SaveSnapshot writes every key as a RESP SET, least recent first.
+func (s *Server) SaveSnapshot(filename string) error {
+	file, err := os.Create(filename)
+	if err != nil {
+		return err
+	}
+	w := bufio.NewWriter(file)
+	var buf []byte
+	s.cache.Each(func(k, v string) {
+		buf = resp.AppendArray(buf[:0], "SET", k, v)
+		w.Write(buf) // bufio keeps first error; Flush returns it
+	})
+	if err := w.Flush(); err != nil {
+		file.Close()
+		return err
+	}
+	return file.Close()
 }
 
 // Execute only knows about Redis logic.
-// Its job: take a command string -> return a response string.
+// Its job: take a command's args -> return a reply.
 // Ideally command dispatcher is preferred, but here we have only 4 commands, so swith case is fine.
-func (s *Server) Execute(cmd string) string {
-	parts := strings.Fields(cmd)
-
-	if len(parts) == 0 {
-		return "ERR empty command"
+func (s *Server) Execute(args []string) resp.Reply {
+	if len(args) == 0 {
+		return resp.Error("ERR empty command")
 	}
 
-	switch parts[0] {
+	switch strings.ToUpper(args[0]) {
 	case "PING":
-		return "PONG"
+		switch len(args) {
+		case 1:
+			return resp.SimpleString("PONG")
+		case 2:
+			return resp.BulkString(args[1])
+		}
+		return wrongArgs(args[0])
 
 	case "SET":
-		if len(parts) < 3 {
-			return "ERR wrong number of arguments for 'SET'"
+		if len(args) != 3 {
+			return wrongArgs(args[0])
 		}
-		key := parts[1]
-		value := parts[2]
-		s.cache.Set(key, value)
-		return "OK"
+		s.cache.Set(args[1], args[2])
+		return resp.SimpleString("OK")
 
 	case "GET":
-		if len(parts) < 2 {
-			return "ERR wrong number of arguments for 'GET'"
+		if len(args) != 2 {
+			return wrongArgs(args[0])
 		}
-		value, exists := s.cache.Get(parts[1])
-		if exists {
-			return value
+		if value, exists := s.cache.Get(args[1]); exists {
+			return resp.BulkString(value)
 		}
-		return "Key not found"
+		return resp.NullBulk{}
 
 	case "DEL":
-		if len(parts) < 2 {
-			return "ERR wrong number of arguments for 'DEL'"
+		if len(args) < 2 {
+			return wrongArgs(args[0])
 		}
-		deleted := s.cache.Del(parts[1])
-		if deleted {
-			return "OK"
+		deleted := 0
+		for _, key := range args[1:] {
+			if s.cache.Del(key) {
+				deleted++
+			}
 		}
-		return "Key not found"
+		return resp.Integer(deleted)
 
 	default:
-		return "ERR unknown command"
+		return resp.Error(fmt.Sprintf("ERR unknown command '%s'", args[0]))
 	}
+}
+
+func wrongArgs(name string) resp.Reply {
+	return resp.Error(fmt.Sprintf("ERR wrong number of arguments for '%s' command", strings.ToLower(name)))
 }

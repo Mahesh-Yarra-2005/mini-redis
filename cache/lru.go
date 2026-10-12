@@ -1,9 +1,7 @@
 package cache
 
 import (
-	"bufio"
 	"fmt"
-	"os"
 	"sync"
 )
 
@@ -120,28 +118,13 @@ func (c *LRUCache) Del(key string) bool {
 	return true
 }
 
-// snapshot function
-func (c *LRUCache) Snapshot(filename string) error {
+// Each calls fn per entry, least recently used first.
+// Holds read lock: fn must not call back into the cache.
+func (c *LRUCache) Each(fn func(key, value string)) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	file, err := os.Create(filename)
-	if err != nil {
-		return err
+	for curr := c.tail.prev; curr != c.head; curr = curr.prev {
+		fn(curr.key, curr.value)
 	}
-	defer file.Close()
-
-	writer := bufio.NewWriter(file)
-	defer writer.Flush()
-
-	curr := c.tail.prev
-	for curr != c.head {
-		line := fmt.Sprintf("SET %s %s\n", curr.key, curr.value)
-		_, err := writer.WriteString(line)
-		if err != nil {
-			return err
-		}
-		curr = curr.prev
-	}
-	return nil
 }
