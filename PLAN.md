@@ -40,7 +40,7 @@ Design:
 Tradeoffs: 8 more bytes per entry; one extra map update for keys with a TTL. Dead keys that are never touched stay in memory until 2.3.
 
 Done:
-- Fake-clock tests: a key is readable just before its expiry and gone at it; `Set` clears a TTL; `Expire` and `Persist` return values; `ExpireTime` does not change LRU order; a dead key does not count as present for `Del`.
+- Fake-clock tests: a key is readable at its expiry time and gone 1 ms later (Redis treats a key as dead only once the clock passes its expiry); setting a key with an expiry already in the past stores nothing and evicts nothing; `Set` clears a TTL; `Expire` and `Persist` return values; `ExpireTime` does not change LRU order; a dead key does not count as present for `Del`.
 - `expires` stays consistent: after random operations, every key in `expires` exists in `data` with a non-zero expiry, and vice versa (checked by a test-only helper or by the concurrency test).
 - `go test -race ./...` clean.
 
