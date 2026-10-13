@@ -60,7 +60,9 @@ accepting clients again.
 - Persistence — cache state survives a restart (snapshot on shutdown, replay on startup)
 - Clean package structure — cache logic (`cache`) and command handling (`server`) live in
   separate Go packages; `main.go` only wires them together
-- Unit, concurrency and end-to-end tests, run with the race detector (`go test -race ./...`)
+- Unit, concurrency and end-to-end tests, run with the race detector (`go test -race ./...`),
+  plus a crash test that kills the real server with `kill -9` mid-write 60 times and checks
+  that no acknowledged write was lost (about 75 seconds; skipped with `go test -short ./...`)
 
 ## Running it locally
 

@@ -624,3 +624,59 @@ Check questions:
 1. Why is `always` capped near 270 writes per second for a single client on this Mac?
 2. How does group commit let 50 clients share one fsync without any of them getting a reply too early?
 3. Why must a failed fsync never be retried?
+
+## 3.4 SIGKILL crash test
+
+Built:
+- `crash_test.go` (package `main`, at the module root). `TestCrashRecovery`:
+  1. Builds the real server binary into a temp directory.
+  2. Starts it with `-port 0` and a temp `-dir`, and waits for its "Listening on" line to learn the port.
+  3. Runs 4 clients that pipeline batches of 50 `SET`s, each client recording how many writes were sent and how many got `+OK`.
+  4. After a random 20 to 200 ms, sends SIGKILL, restarts the server and verifies.
+  5. Repeats 20 times for each of `always`, `everysec` and `no`, all in the same data directory, so every restart also replays the logs of all earlier rounds.
+- It is skipped under `go test -short`, because it takes about 75 seconds.
+
+What it checks, per client and round:
+- Every acknowledged write is present.
+- Every value is exactly what was sent.
+- The keys present form an unbroken prefix of what was sent: if write 500 is there, writes 0 to 499 are too. A gap would mean the log order differs from the order the server applied them.
+- After a restart, the server prints no error.
+
+Why "present" may exceed "acknowledged":
+- A write the server applied and logged just before the kill, whose `+OK` never reached the client, is present but not acknowledged. That is allowed.
+- The opposite, acknowledged but missing, is the bug the test exists to catch.
+
+Results (one run, Apple M1):
+
+| Policy | Acknowledged | Present after 20 crashes |
+|--------|-------------|--------------------------|
+| `always` | 52,650 | 54,850 |
+| `everysec` | 2,377,750 | 2,378,368 |
+| `no` | 1,883,800 | 1,884,377 |
+
+No acknowledged write was lost under any policy.
+
+Key decisions:
+- Real processes, not simulated crashes:
+  - SIGKILL cannot be caught, so no shutdown code runs: no final flush, no `CloseAOF`. That is exactly the situation the log must survive.
+  - A simulated crash inside one process would still share memory with the test.
+- The test lives in package `main` at the module root because it tests the program as a whole, flags and startup included.
+- The kill delay comes from a seeded random generator, so a failing run can be reproduced.
+- Clients use separate keys so each client's writes form one ordered sequence on one connection. That makes the prefix property checkable.
+- The capacity is set to 1,000,000 so nothing is evicted. An eviction would remove keys legitimately and confuse the check.
+
+What this test proves, and what it cannot:
+- It proves write-before-reply: under every policy, a record reaches the operating system before its client sees `+OK`.
+- It cannot test fsync. SIGKILL ends the process, but the OS page cache survives, and the kernel writes those pages to disk later. So `no`, `everysec` and `always` all pass the same way.
+- Proving the fsync policies needs a power-loss simulation: a file layer that drops every byte not yet fsynced when a "crash" is triggered, or a virtual machine whose power is cut. That is listed as a Phase 6 stretch. The fsync ordering itself is covered by the 3.3 unit test with a fake disk.
+
+Verified:
+- `go vet` and `gofmt` are clean; all three policies pass 20 rounds.
+- Mutation check: sending the reply first and writing the log after it is caught.
+  - With an extra 1 ms delay between the two steps, it is caught in round 1: each client lost a batch of 50 acknowledged writes.
+  - Without any delay, the window is only microseconds, and it was still caught in round 2. Thousands of batches per second mean a random kill soon lands inside the window.
+
+Check questions:
+1. Why can this test not tell `always` and `no` apart?
+2. Why may more writes be present after a crash than were acknowledged, but never fewer?
+3. What would a gap in a client's keys (write 500 present, write 499 missing) reveal about the server?
