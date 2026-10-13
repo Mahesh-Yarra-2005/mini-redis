@@ -531,3 +531,80 @@ Check questions:
 1. Why is `PERSIST k` logged as `SET k v`, and what breaks if it is logged as `PERSIST k`?
 2. Why must log records be produced inside the cache lock rather than after it?
 3. Why is a damaged last record repaired, but a damaged middle record fatal?
+
+## 3.3 fsync policies
+
+Built:
+- `persist.AOF`:
+  - `SyncUpTo(offset)`: makes the first `offset` bytes durable, with group commit.
+  - `RunSyncEvery(ctx, interval, onErr)`: the `everysec` background loop.
+  - A `synced` counter. `Close` now also takes the sync lock.
+- `server`:
+  - `Fsync` type (`FsyncEverySec` is the zero value and the default, `FsyncAlways`, `FsyncNo`), plus `ParseFsync`, `WithFsync` and `RunAOFSync(ctx)`.
+  - `logBeforeReply` fsyncs under `always` and only writes to the OS otherwise.
+- `main.go`: flag `-appendfsync always|everysec|no`. An unknown value exits with status 2. The `everysec` loop runs until shutdown.
+
+What `fsync` really costs on this Mac (64-byte append plus sync, 200 times):
+
+| Call | Time per sync |
+|------|---------------|
+| `F_FULLFSYNC` (what Go's `File.Sync` does on macOS) | 3.7 ms |
+| plain `fsync(2)` | 0.1 ms |
+
+- On macOS, plain `fsync` only pushes data to the drive, which may keep it in its own volatile cache. That is not safe against power loss.
+- `F_FULLFSYNC` also flushes the drive's cache, which is the real guarantee and 38 times slower.
+- Go chooses the safe one. As a result, `always` without group commit would cap at about 1 / 3.7 ms, roughly 270 durable writes per second, no matter how fast the CPU is.
+
+Group commit (`SyncUpTo`):
+- Only one fsync runs at a time (`syncMu`). A writer that wants its bytes durable takes that lock.
+- If an earlier fsync already covered its offset, it returns immediately. Otherwise it flushes everything buffered and fsyncs once.
+- While one fsync runs (3.7 ms), other writers queue up. The next fsync covers all of them at once.
+- In the unit test, 50 concurrent writers on a disk with a 20 ms sync needed only 2 fsyncs.
+- The fsync itself runs outside the buffer lock (`mu`), so other clients keep appending to the buffer, under the cache lock, while the disk works.
+
+Key decisions:
+- Under `always`, the sync happens once per reply batch, not once per reply.
+  - This is safe because no reply byte leaves the process before `logBeforeReply` runs: at the end of a batch, or when the next reply would overflow the 4 KB reply buffer (the check from 3.2).
+  - The mutation check proved this check necessary: without it, replies left mid-batch before their records were logged, under all three policies.
+- `SyncUpTo(End())` syncs everything appended so far, not just this client's record. Finding "my record's offset" would need extra bookkeeping, and syncing a little more costs nothing extra: it is one fsync either way.
+- `everysec` syncs only bytes already written to the OS (`written`), never touching the in-memory buffer. That keeps it off the reply path.
+- A failed fsync is never retried:
+  - On Linux, a failed fsync may already have dropped the dirty pages and cleared the error, so a retry can "succeed" without the data ever reaching the disk. This was found by PostgreSQL in 2018 ("fsyncgate").
+  - The error is sticky and calls the fatal hook, which exits the server.
+- `FsyncEverySec` is the zero value, so a server built without `WithFsync` gets Redis's default behavior.
+
+What each policy can lose (also in the README):
+
+| Policy | Process crash | Power loss |
+|--------|---------------|------------|
+| `always` | nothing | nothing acknowledged |
+| `everysec` | nothing | about the last second |
+| `no` | nothing | whatever the OS had not yet written |
+
+A process crash loses nothing under any policy, because records reach the OS before the reply.
+
+Verified:
+- `go vet`, `gofmt` and `go test -race -count=2 ./...` are clean.
+- `persist` tests:
+  - `SyncUpTo` makes bytes durable and skips an already covered offset.
+  - Group commit: 50 writers, 2 fsyncs.
+  - A failed fsync is sticky.
+  - `RunSyncEvery` syncs and exits on cancel.
+- Server test: one client pipelines 1,000 `SET`s in a single write (5,000 bytes of replies, more than the 4 KB buffer). For every reply received, its record must already be fsynced (`always`) or written (`everysec`, `no`). It runs on a fake disk with a slow sync to widen race windows.
+- A failing fsync reaches the fatal hook; `ParseFsync` accepts the three names and rejects others.
+- Mutation checks:
+
+| Mutation | Caught by |
+|----------|-----------|
+| `always` writes but does not fsync | reply-ordering test (`always`) |
+| no flush when a reply would overflow the buffer | reply-ordering test, all three policies |
+| fsync error not sticky (retry allowed) | sticky-error test |
+
+- Manual run: each policy starts, logs a key and shuts down cleanly; after three restarts with different policies, all three keys are there.
+
+Benchmark: pending (the machine was on battery at 11%, which throttles the CPU and would distort the numbers).
+
+Check questions:
+1. Why is `always` capped near 270 writes per second for a single client on this Mac?
+2. How does group commit let 50 clients share one fsync without any of them getting a reply too early?
+3. Why must a failed fsync never be retried?

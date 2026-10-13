@@ -88,12 +88,25 @@ Flags (all optional):
 | `-dir` | `.` | directory for the snapshot file |
 | `-capacity` | `100` | maximum number of keys before LRU eviction |
 | `-appendonly` | `true` | log every write to `appendonly.aof` and rebuild state from it at startup |
+| `-appendfsync` | `everysec` | when the log is forced to disk: `always`, `everysec` or `no` |
 
 With `-appendonly` (the default), every change is appended to `appendonly.aof` before the
 client gets its reply, so a crash of the server process loses no acknowledged write. On
 startup the log is replayed; if the last record was only half-written when the process died,
 it is cut off, while damage anywhere earlier stops the server with an error. On the first start
 with the log enabled, an existing `dump.txt` is imported into the log.
+
+What each `-appendfsync` policy can lose:
+
+| Policy | Server process crashes | Machine loses power |
+|--------|------------------------|---------------------|
+| `always` | nothing | nothing acknowledged |
+| `everysec` | nothing | about the last second |
+| `no` | nothing | whatever the OS had not yet written (can be tens of seconds) |
+
+A process crash never loses an acknowledged write under any policy, because the record reaches
+the operating system before the reply is sent. The policies differ only in when the OS is forced
+to put it on the disk itself.
 
 `SAVE` writes a snapshot on demand. The snapshot is always written to a temporary file,
 fsynced and renamed over the old one, so a crash during a save never leaves a half-written
