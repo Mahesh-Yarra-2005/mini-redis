@@ -27,7 +27,7 @@ func TestExecute(t *testing.T) {
 		{[]string{"PING", "a", "b"}, resp.Error("ERR wrong number of arguments for 'ping' command")},
 		{[]string{"NOPE", "x"}, resp.Error("ERR unknown command 'NOPE'")},
 		{[]string{"SET", "a"}, resp.Error("ERR wrong number of arguments for 'set' command")},
-		{[]string{"SET", "a", "1", "extra"}, resp.Error("ERR wrong number of arguments for 'set' command")},
+		{[]string{"SET", "a", "1", "extra"}, resp.Error("ERR syntax error")}, // unknown SET option
 		{[]string{"GET"}, resp.Error("ERR wrong number of arguments for 'get' command")},
 		{[]string{"DEL"}, resp.Error("ERR wrong number of arguments for 'del' command")},
 		{[]string{"GET", "a"}, resp.NullBulk{}},
