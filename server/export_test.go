@@ -4,6 +4,7 @@ import (
 	"io"
 
 	"mini-redis/cache"
+	"mini-redis/persist"
 )
 
 // test-only: snapshot to any writer, e.g. one that blocks
@@ -19,4 +20,15 @@ func (s *Server) Entries() []cache.Entry {
 // DeleteExpired runs one sweeper round, as the background job would.
 func (s *Server) DeleteExpired() {
 	s.cache.DeleteExpired(20)
+}
+
+// UseAOF wires a log on any file (fakes included), as EnableAOF would.
+func (s *Server) UseAOF(a *persist.AOF) {
+	s.aof = a
+	s.cache.SetLogger(s.logChange)
+}
+
+// SetFatal replaces the exit-on-error hook.
+func (s *Server) SetFatal(fn func(error)) {
+	s.fatal = fn
 }
