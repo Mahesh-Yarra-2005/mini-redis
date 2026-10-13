@@ -237,3 +237,32 @@ Check questions:
 1. Why does every deletion go through one `remove` function?
 2. Why must `SetWithExpiry` with a past time not insert the key?
 3. Why did adding a small helper function make `Get` slower, and how did the fix avoid it?
+
+## 2.2 TTL commands
+
+Built:
+- `server/ttl.go`: `SET` with `EX`, `PX`, `EXAT`, `PXAT`; `EXPIRE`, `PEXPIRE`, `TTL`, `PTTL`; shared parsing, overflow checks and Redis error messages. `PERSIST` is a one-liner in the `Execute` switch.
+- `cache.Now()`: the server reads time from the cache's clock, so there is a single time source and command tests can use a fake clock.
+- `server/ttl_test.go`: 47 steps on a fake clock covering every command, option, rounding case and error. `TestRedisCLITTL` runs `SET ... EX`, `TTL` and `PERSIST` through the real `redis-cli`.
+
+Key decisions:
+- All four `SET` options become one absolute Unix-millisecond time. `expireOption` maps each option to two facts (milliseconds per unit, absolute or relative), so one code path handles all four.
+- `Execute` is still a switch with 9 commands, but larger commands live in their own functions, so each switch case is one line. A command table is the next step if the list keeps growing.
+- `EXPIRE` with 0 or a negative number deletes the key immediately (returns 1 if it existed), as in Redis. It calls `Del` instead of computing a past time.
+- `TTL` rounds to the nearest second: `(ms + 500) / 1000`. 8.5 seconds left shows as 9, as in Redis.
+- `TTL` reads the expiry and then the clock in two steps. On a real clock time can move between them, so a negative remainder is clamped to 0, as Redis does.
+- Overflow: a client-supplied number multiplied by 1000 and added to the current time can exceed int64. Both steps are checked, and an overflow gives `ERR invalid expire time`.
+- One 1.5 test changed on purpose: `SET a 1 extra` now replies `ERR syntax error` (unknown option), which is what Redis says, instead of "wrong number of arguments".
+
+Deliberate difference from Redis, found by comparing with a real `redis-server`:
+- Real Redis 8.10.2 replies `OK` to `SET k v EX 9223372036854775` and then has no key (`TTL k` gives -2). It checks that seconds times 1000 fits in int64 but not the addition of the current time, so the expiry wraps to a time in the past and the key dies instantly. `EXPIRE k 9223372036854775` correctly returns an error.
+- MiniRedis returns `ERR invalid expire time in 'set' command` for both. A silent `OK` for a key that was never stored is a bug, not behavior worth copying. The mutation check confirmed it: removing the addition check makes MiniRedis reply `OK` exactly like Redis.
+
+Verified:
+- `go vet`, `gofmt` and `go test -race -count=2 ./...` are clean, including both `redis-cli` tests.
+- Mutation checks: removing the addition overflow check fails 2 steps; removing TTL rounding fails 1 step.
+
+Check questions:
+1. Why does `SET k v EX 10` store an absolute time instead of "10 seconds"?
+2. Where can the expiry calculation overflow, and what happens in real Redis when it does?
+3. Why does `TTL` need to clamp a negative remainder to 0?
