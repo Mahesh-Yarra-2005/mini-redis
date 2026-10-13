@@ -8,8 +8,9 @@ MiniRedis is a small TCP server that behaves like a stripped-down Redis. You con
 send commands in RESP (Redis's own wire protocol), and it talks back — same idea as the real
 thing, just built from first principles instead of using a library.
 
-It supports the basics: `PING`, `SET`, `GET`, `DEL`. Multiple clients can connect and use it
-at the same time. Under the hood, it's a real LRU cache (not just a plain map), so old keys
+It supports `PING`, `SET`, `GET`, `DEL`, and key expiry: `SET ... EX/PX/EXAT/PXAT`, `EXPIRE`,
+`PEXPIRE`, `TTL`, `PTTL` and `PERSIST`. Multiple clients can connect and use it at the same
+time. Under the hood, it's a real LRU cache (not just a plain map), so old keys
 get evicted once it's full — and if the server restarts, it remembers what was in the cache
 before it shut down.
 
@@ -53,6 +54,8 @@ accepting clients again.
 - Thread-safe cache access using mutexes (no race conditions under concurrent load)
 - A proper LRU cache — O(1) get/put/delete, backed by a hash map + doubly linked list,
   not just a plain map with no eviction
+- Key expiry — keys can be given a time to live; expired keys are removed when accessed and
+  by a background sweeper, and TTLs survive a restart
 - Graceful shutdown — catches Ctrl+C / SIGTERM / SIGHUP, saves a snapshot before exiting
 - Persistence — cache state survives a restart (snapshot on shutdown, replay on startup)
 - Clean package structure — cache logic (`cache`) and command handling (`server`) live in
@@ -147,6 +150,23 @@ back. On the current hosting (Railway), the container's filesystem doesn't survi
 redeploy, so `dump.txt` resets each time new code ships. Attaching a persistent volume (or
 moving to a VM-based host) would close this gap for a production deployment.
 
+**Key expiry — lazy plus active, as in Redis.**
+Each key stores the absolute moment it expires, not "seconds remaining", so a snapshot can be
+saved and reloaded without silently extending anyone's TTL. Expired keys are removed two
+ways. Lazily: every command that touches a key checks its expiry first and treats a dead key
+as missing. Actively: a background sweeper runs 10 times a second and checks keys that have a
+TTL in rounds of 20, running another round while more than 25% of the last one was dead.
+Without the sweeper, expired keys that nobody reads would hold memory forever.
+
+The sweeper walks the keys with a saved cursor, so each tick continues where the last one
+stopped and every key is checked once per pass. A first version sampled keys by iterating a
+Go map, whose iteration starts at a random point. Measurement showed that this is far from a
+random sample: the sweeper kept revisiting already-cleaned regions and left most dead keys
+behind for tens of seconds. The cursor scan, which is what Redis 6 and later do, clears the
+same workload in under a second.
+
+Keys without a TTL pay almost nothing: the clock is only read for keys that have an expiry.
+
 ## What's next
 
 Things I know are missing, in rough order of priority:
@@ -155,7 +175,6 @@ Things I know are missing, in rough order of priority:
   almost nothing, not just everything since the last graceful shutdown
 - **Sharded locking** — split the keyspace across multiple locks instead of one global
   mutex, so unrelated keys stop blocking each other
-- **TTL support** — `SET key value EX seconds`, so keys can expire on their own
 - **Persistent storage on deploy** — attach a volume (or move to a VM) so data survives
   a redeploy, not just a local restart
 

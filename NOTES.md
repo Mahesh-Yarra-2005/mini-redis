@@ -299,3 +299,45 @@ Check questions:
 1. Why did random-start map iteration make the 25% rule stop too early?
 2. Why must the cursor stay in place after a deletion?
 3. Why does `RunExpiry` take a context instead of running forever?
+
+## 2.4 TTL in the snapshot, regression check
+
+Built:
+- `Each(fn func(key, value string, expireAt time.Time))`: also passes the expiry (zero time if none).
+- `SaveSnapshot` writes `SET k v PXAT <unix-ms>` for keys with a TTL and plain `SET k v` otherwise. `LoadSnapshot` did not change: it replays commands, and `SET` has understood `PXAT` since 2.2.
+- Tests: `TestEachPassesExpiry` (cache) and `TestSnapshotKeepsTTL` (server). The server test saves, advances the fake clock by 2 seconds of "downtime", and reloads: a 100-second key has 98 seconds left, a 500 ms key is gone, and a key without a TTL still has none.
+- README: the command list, a feature bullet, and a design section on lazy plus active expiry; TTL removed from "What's next".
+- `bench/phase-2.txt` (Phase 2 code) and `bench/baseline-1.2-n10.txt` (Phase 1 code re-run with the same settings), 10 runs each.
+
+Key decisions:
+- Absolute time in the snapshot. Downtime counts against the TTL: a key with 60 seconds left that is saved, then reloaded 3 seconds later, has 57 seconds left. Saving "seconds remaining" would hand every key free extra life on every restart.
+- A key whose `PXAT` passed while the server was down is not stored at load time, because `SET` with a past expiry stores nothing (2.1). No special code in the loader.
+- Benchmark method: the Phase 1 baseline had only 5 runs and was very noisy for `Set`, so comparing against it showed swings from -41% to +39% that no code change explains. The Phase 1 commit was checked out in a separate `git worktree`, its benchmarks re-run with the same flags and 10 runs, and the two compared with `benchstat`. Tests were not run while benchmarks ran, since they compete for the CPU.
+
+Regression check (Phase 1 code vs Phase 2 code, Apple M1, 10 runs each):
+
+| Benchmark | 1 core | Comment |
+|-----------|--------|---------|
+| Get | -0.7% | unchanged |
+| Set | +1.8% | 48 to 64 bytes per key (size class) |
+| Mixed | +0.6% | unchanged |
+| geomean, all core counts | +0.28% | no regression |
+
+- Multi-core results move in both directions (`Get-4` -23%, `Set-2` +44%) and `Set-2` varies by ±43% between runs. Keys without a TTL take the same code path at every core count, so these swings are lock-contention noise, not the code. The single-core numbers are the clean signal.
+- Memory: `Set` allocates 64 instead of 48 bytes per new key (+33%), exactly as predicted in 2.1.
+
+Verified:
+- `go vet`, `gofmt` and `go test -race -count=2 ./...` are clean.
+- Mutation check: writing plain `SET` without `PXAT` fails two reload checks (the TTL is lost and the dead key comes back to life).
+- Manual run: `SET s v EX 60`, Ctrl+C, the dump shows `SET s v PXAT 1791899682052`, restart about 3 seconds later, `TTL s` is 57.
+
+Check questions:
+1. Why must the snapshot store `PXAT` (absolute) rather than `PX` (relative)?
+2. Why did the loader need no changes to support TTLs?
+3. Why was the old 5-run baseline not good enough to judge a regression?
+
+## Phase 2 summary
+
+Keys can expire. `SET ... EX/PX/EXAT/PXAT`, `EXPIRE`, `PEXPIRE`, `TTL`, `PTTL` and `PERSIST` behave as in Redis (with one deliberate difference: an expiry that overflows is rejected instead of silently accepted). Dead keys are removed on access and by a cursor-based background sweeper, and TTLs survive restarts. Keys without a TTL are as fast as before; each key uses 16 more bytes.
+
+Two findings came from measuring instead of assuming: the inlining regression in 2.1, and the biased map sampling in 2.3. Both were invisible in tests that only checked correctness.
