@@ -1,105 +1,154 @@
-# Phase 2: Key lifecycle
+# Phase 3: Durability
 
-Outcome: keys can be given a time to live, expire on their own, and keep their expiry across a restart. Commands behave as in Redis, so `redis-cli` works unchanged. Keys without a TTL cost nothing extra.
+Outcome: every acknowledged write survives a process crash, and survives power loss within the chosen fsync policy. State is rebuilt exactly on restart. Each increment is tested for crash behavior, not only correctness.
 
-Phase 1's plan is archived in `plans/phase-1.md`.
+Earlier plans are archived in `plans/`.
 
-Commands added in this phase:
+Problems this phase fixes:
+- `SaveSnapshot` truncates `dump.txt` in place, so a crash mid-write destroys the only copy.
+- It writes the file while `cache.Each` holds the cache read lock, so writers wait on disk I/O.
+- `main.go` saves while clients are still writing, so a `SET` acknowledged during shutdown can be lost.
+- A crash (kill -9, power loss) loses everything since the last clean exit.
 
-| Command | Reply |
-|---------|-------|
-| `SET k v EX s` / `PX ms` | `+OK`; key expires after s seconds / ms milliseconds |
-| `SET k v EXAT t` / `PXAT t` | `+OK`; key expires at Unix time t (seconds / milliseconds) |
-| `SET k v` | `+OK`; clears any existing TTL, as in Redis |
-| `EXPIRE k s` / `PEXPIRE k ms` | `:1` if the key exists, `:0` if not; a time of 0 or less deletes the key |
-| `TTL k` / `PTTL k` | remaining seconds / milliseconds; `-1` if no TTL; `-2` if no key |
-| `PERSIST k` | `:1` if a TTL was removed, `:0` otherwise |
+A first draft of this plan was reviewed specifically for crash windows and replay bugs. The review found three ways to lose acknowledged writes. The design below avoids them by construction. `NOTES.md` explains each one as it becomes relevant.
 
 ## Design decisions for the whole phase
 
-These are the choices that shape every increment. Each one is explained in the learn session before it is built.
+- **Every log record sets a key's whole state.** The append-only file (AOF) has only two record types: `SET k v [PXAT abs]` and `DEL k`.
+  - `SET ... EX/PX`, `EXPIRE` and `PEXPIRE` are logged as `SET k v PXAT <abs>` with the current value.
+  - `PERSIST` is logged as `SET k v`.
+  - `EXPIRE` with 0 or less, a successful `DEL` and an LRU eviction are logged as `DEL k`.
+  - Each record fixes the key's state no matter what came before it, so replaying the file with the real clock after downtime is correct. Logging `PERSIST k` as-is would fail: on replay, the earlier `SET k v PXAT <now past>` stores nothing, and `PERSIST` then finds no key.
+  - Expiry deletions (lazy and sweeper) are not logged: replay reproduces those deaths.
+  - Assumption: the wall clock does not go backward across restarts.
+- **The cache lock decides log order.**
+  - The cache emits a change record (`cache.Change{Key, Value, ExpireAt, Deleted}`) from inside its critical section, through a logger installed once after loading.
+  - The log order therefore always equals the order in which changes were applied, even with many clients.
+  - The cache stays ignorant of RESP and files.
+  - Lock order: cache lock first, then the AOF's lock.
+- **Write before reply.**
+  - Encoded records go to an in-memory buffer.
+  - Before a connection writes a reply, the log is made durable according to the policy:
+    - `no` / `everysec`: hand the bytes to the OS.
+    - `always`: fsync up to the current end of the log.
+  - fsync never runs under the cache lock. Concurrent `always` writers share one fsync (group commit).
+  - Reads can see a write that is not durable yet; Redis has the same behavior in `everysec` mode.
+- **Replay never appends.** The file is loaded before the logger is installed.
+- **Strict replay.**
+  - AOF records must be RESP arrays; inline text is rejected, so stale bytes left after a power loss cannot parse as commands.
+  - Only a legacy `dump.txt` keeps inline parsing.
+- **Failure policy.**
+  - A failed write or fsync truncates the file back to the last good record if possible, logs and exits.
+  - An fsync is never retried (on Linux a failed fsync may already have dropped the data).
+- **One source of truth.**
+  - With AOF on, `appendonly.aof` wins and `dump.txt` is not written at shutdown.
+  - First start with AOF on and no AOF: load a legacy `dump.txt` if present, then immediately write the AOF from memory.
 
-- **Absolute expiry time.** Each entry stores the moment it dies (Unix milliseconds), not "seconds remaining". A remaining time would silently extend the key's life every time it is saved and reloaded. Redis does the same.
-- **Near-zero cost without a TTL.** An expiry of 0 means "never". The clock is only read when an entry actually has an expiry. Measured in 2.1: `Get` is unchanged (+0.4 ns); `Set` is about 4.6% slower, because the node grew from 48 to 56 bytes and Go's allocator rounds that up to 64.
-- **Injected clock.** The cache reads time through a function it is given (`cache.WithClock`). Tests pass a fake clock and move it forward instantly, so no test sleeps and no test is flaky.
-- **Two ways to expire, as in Redis.** Lazy: every access checks the expiry and treats a dead key as missing. Active: a background sweeper removes dead keys nobody reads, which would otherwise hold memory forever.
-- **Cursor scan, not a heap, for the sweeper.** Each tick checks keys with a TTL in rounds of 20, deletes the dead ones, and runs another round while more than 25% of the last round was dead. Keys are scanned with a saved cursor, so each tick continues where the previous one stopped and every key is checked once per pass; this is what Redis 6+ does. A min-heap ordered by expiry time would be exact, but every TTL change would cost O(log n) plus heap bookkeeping. The cursor scan costs O(1) per key and bounds the CPU spent per tick; the price is that a dead key can linger briefly, which lazy expiry hides. (The first version sampled from a Go map, as older Redis sampled randomly. Measurement showed Go's map order is far from random, so the sweeper stalled; see `NOTES.md`, 2.3.)
-- **Secondary index.** The sweeper needs to walk only the keys that have a TTL, so the cache keeps them in a second structure, the `expiring` slice. Each node remembers its slot, so removal is O(1): the last element fills the gap. Every path that sets, clears, deletes or evicts a key must keep the slice consistent. Redis keeps the same idea as its `expires` dictionary.
-- **Recency.** Commands that change a key (`SET`, `EXPIRE`, `PERSIST`) count as a use and refresh its LRU position. `TTL` and `PTTL` only look, as in Redis.
+## 3.1 Plumbing and atomic snapshot
 
-## 2.1 Expiry in the cache, lazy deletion
-
-Learn: why TTLs exist (sessions, rate limits, cache freshness); absolute vs relative time; Unix time and milliseconds; wall clock vs monotonic clock; dependency injection of a clock; functional options in Go.
-
-Design:
-- `Node` gains `expireAt int64` (Unix ms, 0 = never). The cache gains `now func() time.Time` and an index of keys that have a TTL (a map in 2.1, replaced by a slice in 2.3).
-- `NewLRUCache(capacity, opts...)`, with option `WithClock(func() time.Time)`. Existing callers compile unchanged.
-- New methods: `SetWithExpiry(key, value, at time.Time)`, `Expire(key, at) bool`, `Persist(key) bool`, `ExpireTime(key) (time.Time, bool)` (zero time means no expiry; does not refresh recency).
-- `Set` clears an existing expiry. `Get`, `Del` and the new methods remove a dead key first and then behave as if it were missing. `Del` of a dead key returns false.
-
-Tradeoffs: 8 more bytes per entry; one extra map update for keys with a TTL. Dead keys that are never touched stay in memory until 2.3.
-
-Done:
-- Fake-clock tests: a key is readable at its expiry time and gone 1 ms later (Redis treats a key as dead only once the clock passes its expiry); setting a key with an expiry already in the past stores nothing and evicts nothing; `Set` clears a TTL; `Expire` and `Persist` return values; `ExpireTime` does not change LRU order; a dead key does not count as present for `Del`.
-- The TTL index stays consistent: after random operations, every key in it exists in `data` with a non-zero expiry, and vice versa (checked by a test-only helper or by the concurrency test).
-- `go test -race ./...` clean.
-
-## 2.2 TTL commands
-
-Learn: Redis option parsing (`SET` takes optional arguments in any order); integer parsing and overflow; how Redis reports TTL states with -1 and -2; seconds vs milliseconds rounding.
-
-Design:
-- `SET` parses `EX`, `PX`, `EXAT`, `PXAT`. All four become one absolute expiry time.
-- New commands `EXPIRE`, `PEXPIRE`, `TTL`, `PTTL`, `PERSIST`, with the replies in the table above.
-- Errors match Redis: a non-number gives `ERR value is not an integer or out of range`; zero or negative in `SET` gives `ERR invalid expire time in 'set' command`; two expiry options or an unknown option gives `ERR syntax error`.
-- `TTL` rounds to the nearest second, as Redis does.
-- The server's clock is the cache's clock, so command tests also use the fake clock.
-
-Tradeoffs: the `Execute` switch grows from 4 to 9 commands. That is the point where a command table (name to handler and argument count) becomes cleaner than a switch. The switch is kept for this increment, and the comment that says "only 4 commands" is updated. A command table can follow as its own refactor if it starts to hurt.
-
-Done:
-- Table tests for every command, option combination and error message.
-- `TestRedisCLI` gains `SET k v EX 100`, `TTL k`, `PERSIST k`.
-- `go test -race ./...` clean.
-
-## 2.3 Active expiry
-
-Learn: why lazy expiry alone leaks memory; Redis's active expiry algorithm and the 25% rule; why random sampling needs truly random samples; cursor-based incremental scans; swap-delete for O(1) removal from a slice; `time.Ticker`; goroutine lifecycle and leaks; `context.Context` and `signal.NotifyContext` for cancellation.
+Learn: what "durable" means; the page cache; `write` vs `fsync`; why replacing a file in place is unsafe; write-temp-then-rename and why the directory needs an fsync too; copy-on-write and Redis's `fork()`; why copying Go strings is cheap; command-line flags; shutdown ordering.
 
 Design:
-- The TTL index becomes `expiring []*Node` plus a `cursor`; each node stores its slot in `expIdx`.
-- `cache.DeleteExpired(sample int) (deleted, sampled int)`: one round. It checks up to `sample` keys starting at the cursor, deletes the dead ones and advances the cursor, wrapping at the end. It takes the lock once per round.
-- `cache.RunExpiry(ctx, interval)`: every `interval` (100 ms, i.e. 10 times a second, as in Redis), run rounds of 20 while more than 25% of the round was dead, up to 16 rounds per tick so one tick cannot hold the lock for long. Returns when `ctx` is cancelled.
-- `main.go` uses `signal.NotifyContext`, so one context is cancelled on shutdown; the sweeper and the main goroutine both wait on it.
+- Flags in `main.go`: `-dir`, `-port` (0 allowed), `-capacity`, `-appendonly` (default yes), `-appendfsync` (default everysec). The server prints its actual address once ready.
+- `cache.Entries()` copies live entries under the read lock. Only string headers are copied, not the bytes, so this is a cheap stand-in for `fork()`. Snapshots write from the copy, so no disk I/O happens under the lock.
+- New package `persist` with `WriteFileAtomic(dir, name, write)`:
+  - Steps: create a temp file in the same directory, write, fsync, close, rename over the target, fsync the directory.
+  - On macOS, Go's `Sync` uses `F_FULLFSYNC`. Whether that works on a directory is checked here, with a fallback to plain `fsync`.
+  - Leftover temp files are removed at startup.
+- `SaveSnapshot` uses it.
+- New `SAVE` command.
+- Shutdown order: stop accepting clients, stop the sweeper, block further writes, then save or flush and exit.
 
-Tradeoffs: the lock is held during each round, briefly blocking clients; the round size and round limit bound that pause. A dead key can stay in memory for up to one full pass of the scan.
+Tradeoffs: the copy briefly doubles the memory for string headers (not values); fsync makes `SAVE` slower but safe.
 
 Done:
-- Fake-clock test: 1,000 dead keys, 1,000 keys without a TTL and 1,000 live keys with a TTL; repeated `DeleteExpired(20)` calls remove all dead keys and none of the live ones, within one pass (at most 100 rounds for 2,000 TTL keys).
-- Test of the 25% rule: one tick deletes nothing when nothing is dead, and exactly 16 x 20 when everything is dead.
-- Test that `RunExpiry` returns promptly after its context is cancelled (no leaked goroutine).
-- `go test -race ./...` clean, including the sweeper running alongside the concurrency test.
+- A failure while writing, and a failed rename, both leave the old file untouched with no temp file left.
+- A slow snapshot write does not block `SET`.
+- Directory fsync works on this machine.
+- With AOF off, behavior is unchanged.
 
-## 2.4 TTL in the snapshot, regression check
+## 3.2 Change records, AOF append, replay
 
-Learn: why the snapshot must store absolute times; what happens to a key that expired while the server was down; how to compare benchmarks statistically with `benchstat`.
+Learn: write-ahead logging; idempotent and state-setting records; why log order must match apply order; torn writes and how to recover from a truncated tail; why garbage in the middle of a log is fatal while garbage at the end is not; byte offsets in a buffered reader.
 
 Design:
-- `Each` also passes each entry's expiry and skips dead entries.
-- `SaveSnapshot` writes `SET k v PXAT <ms>` for keys with a TTL and plain `SET k v` otherwise. `LoadSnapshot` needs no change: it replays commands, and 2.2 taught `SET` the `PXAT` option.
-- A key whose `PXAT` time passed while the server was down is gone after loading.
-- Benchmarks re-run with `-count 10` and compared with `bench/baseline-1.2.txt` using `benchstat`. Results saved as `bench/phase-2.txt`.
+- The cache emits `Change` records at `set` (an eviction first emits `Deleted` for the evicted key), and at `Del`, `Expire` and `Persist` when they change something. The shared `remove()` does not emit, so expiry deletions stay silent.
+- `persist.AOF` opens `appendonly.aof` with `O_APPEND`. Methods: `Append(Change)`, `Flush`, `End`, `Close`. It reaches the file through a small interface so tests can fake it.
+- The connection loop flushes the log before writing replies (policy `no` in this increment).
+- Startup replay:
+  - A strict reader that tracks the byte offset of the last complete command.
+  - A torn tail is truncated at that offset, fsynced and reported.
+  - A protocol error in the middle of the file stops startup with a clear error.
+- Legacy `dump.txt` migration as described above.
 
-Tradeoffs: none new; the snapshot is still only written at graceful shutdown (crash safety is Phase 3).
+Tradeoffs: `EXPIRE` and `PERSIST` rewrite the value into the log, which costs bytes but removes a class of replay bugs. Recency (LRU order) is not logged, so replay rebuilds the keys and values but not exact recency; Redis does not persist it either.
 
 Done:
-- Snapshot round trip with a fake clock: a live TTL key keeps the same expiry time; a key past its expiry is not restored; a key without a TTL stays without one.
-- `benchstat` shows no significant regression for `Get`, `Set` and `Mixed` on keys without a TTL.
-- README updated: TTL commands, the two expiry mechanisms, and the "What's next" list.
+- Replay-equivalence property test, the key test of the phase: seeded random operations at capacity 4 on a fake clock, replayed into a fresh server at a later time. Includes every `SET` option, `DEL`, `EXPIRE` with 0 or less, `PERSIST`, `GET`, sweeper rounds and clock jumps. Live keys, values and expiry times must match.
+- Named regression cases: `PERSIST` after a short TTL plus downtime; an eviction next to an expired key.
+- Exhaustive torn tail: for every byte offset of a valid AOF, loading succeeds, the state equals the prefix of complete commands, and the file is truncated exactly there.
+- A byte flipped in the middle of the file stops startup.
+- Loading does not change the file's size.
+- An eviction appears as `DEL` before its `SET`.
 
-## Exit criteria for Phase 2
+## 3.3 fsync policies
 
-- All four increments merged, one branch each.
-- `go vet ./...`, `gofmt -l .` and `go test -race ./...` clean.
-- `redis-cli` can run every new command against the server.
+Learn: what `fsync` guarantees; why it is slow; `F_FULLFSYNC` vs `fsync` on macOS; group commit; the three Redis policies and what each loses on power loss.
+
+Design:
+- `always`: before each reply is written, fsync up to the end of the log. This happens before every reply, not once per batch, because the reply buffer can flush on its own mid-batch.
+- `everysec`: a goroutine fsyncs once a second and stops on the shutdown context.
+- `no`: never fsync; the OS decides.
+- Errors exit the server.
+
+Tradeoffs: `always` is safest and slowest; `everysec` can lose about a second on power loss; `no` can lose more. A process crash loses nothing under any policy, because data reaches the OS before the reply.
+
+Done:
+- A fake file records the order of writes, syncs and replies. In `always` mode no reply is sent before its sync, including a pipelined batch larger than the reply buffer.
+- The `everysec` goroutine exits on cancel.
+- A sync error makes the server exit.
+- `redis-benchmark` results for AOF off / no / everysec / always, with and without pipelining, recorded in `bench/phase-3.txt` and explained.
+
+## 3.4 SIGKILL crash test
+
+Learn: what a crash test can and cannot prove; the difference between a process crash and a power loss; testing with real processes in Go.
+
+Design: an integration test builds the server binary, runs it on a random port and a temp directory, has several clients pipeline writes while recording which were acknowledged, kills it with SIGKILL at a random moment, restarts it, and checks the data. It runs 20 rounds and is skipped under `go test -short`.
+
+Tradeoffs: SIGKILL leaves the OS page cache intact, so this proves write-before-reply, not fsync, and all three policies pass alike. Testing power loss needs a fault-injecting file layer or a virtual machine; that is an optional stretch.
+
+Done:
+- Every acknowledged write is present with that value or a later one.
+- For each client, the keys present form a prefix of what it sent.
+- No value appears that was never sent.
+- 20 rounds pass for every policy.
+
+## 3.5 AOF rewrite (compaction)
+
+Learn: why logs grow without bound; compaction; stop-the-world vs background rewrites; how Redis 7's multi-part AOF avoids stopping the world.
+
+Design: a `BGREWRITEAOF` command, stop-the-world, which is fine at the default capacity of 100:
+1. Under the cache lock, write `appendonly.aof.tmp` with one `SET` per live key.
+2. fsync, rename, fsync the directory.
+3. Switch appends to the new file.
+
+A crash leaves either the old file or the new one.
+
+Tradeoffs: clients wait during the rewrite, so this does not scale to large caches. Redis 7's multi-part AOF with a manifest removes the pause and stays in Phase 6 as a stretch.
+
+Done:
+- A failure injected at each step leaves the old AOF valid and still receiving appends.
+- After a rewrite the file is smaller and replays to the same state.
+- Writes concurrent with a rewrite are not lost (`-race`).
+- The README documents persistence modes, flags and the guarantee of each policy.
+
+## Exit criteria for Phase 3
+
+- All five increments merged, one branch each.
+- `go vet ./...`, `gofmt -l .` and `go test -race ./...` clean; the crash test passes without `-short`.
+- Manual check:
+  1. `go run . -appendfsync always`
+  2. Write with `redis-cli`, including TTLs.
+  3. `kill -9`, restart, verify.
+  4. `BGREWRITEAOF`, restart, verify.
 - `NOTES.md` has an entry with check questions per increment.
