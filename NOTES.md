@@ -497,7 +497,7 @@ Verified:
   - 200 random seeds of 300 operations each on a fake clock at capacity 4, mixing every SET option, past `PXAT`, `DEL` of several keys, `EXPIRE` with 0 and negatives, `PEXPIRE`, `PERSIST`, `GET`, sweeper rounds and clock jumps.
   - Then up to 5 seconds of downtime and a replay into a new server: the state matches exactly every time, and the file does not grow.
 - Named regression tests for both review scenarios (`PERSIST` after downtime, eviction next to an expired key).
-- Torn tail at every byte offset of a 4-record log (a cut at each of its 125 positions): the state equals the complete records, and the file is truncated exactly at the last one.
+- Torn tail at every byte offset of a 4-record, 142-byte log (143 cut positions, 0 through 142): the state equals the complete records, and the file is truncated exactly at the last one.
 - Corruption tests: a flipped byte, an inline line or an unknown command in the middle of the file each stop startup and leave the file unchanged.
 - Migration test, record-format test, and a TCP test that reads the AOF after each reply.
 - Mutation checks, each caught:
