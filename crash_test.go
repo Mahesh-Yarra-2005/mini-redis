@@ -162,7 +162,8 @@ func verify(t *testing.T, addr string, round int, sent, acked []int) (total int)
 	return total
 }
 
-// SIGKILL mid-write, restart, check, 20 times per policy. Proves
+// SIGKILL mid-write (and maybe mid-rewrite), restart, check, 20 times
+// per policy. Proves
 // write-before-reply. Not fsync: SIGKILL keeps the OS page cache.
 func TestCrashRecovery(t *testing.T) {
 	if testing.Short() {
@@ -174,7 +175,7 @@ func TestCrashRecovery(t *testing.T) {
 		t.Run(policy, func(t *testing.T) {
 			dir := t.TempDir()
 			rng := rand.New(rand.NewPCG(42, uint64(len(policy))))
-			totalAcked, totalPresent := 0, 0
+			totalAcked, totalPresent, midRewrite := 0, 0, 0
 
 			for round := 0; round < crashRounds; round++ {
 				p := startServer(t, bin, dir, policy)
@@ -189,10 +190,28 @@ func TestCrashRecovery(t *testing.T) {
 						sent[c], acked[c] = writer(p.addr, round, c)
 					}()
 				}
-				time.Sleep(time.Duration(20+rng.IntN(180)) * time.Millisecond)
+				killAfter := time.Duration(20+rng.IntN(180)) * time.Millisecond
+				rewriteAfter := time.Duration(rng.Int64N(int64(killAfter)))
+				// one compaction per round, at a random moment: some
+				// kills land mid-rewrite
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					time.Sleep(rewriteAfter)
+					if conn, err := net.Dial("tcp", p.addr); err == nil {
+						conn.Write(resp.AppendArray(nil, "BGREWRITEAOF"))
+						resp.NewReader(conn).ReadReply()
+						conn.Close()
+					}
+				}()
+				time.Sleep(killAfter)
 				p.cmd.Process.Kill() // SIGKILL: no shutdown code runs
 				p.cmd.Wait()
 				wg.Wait()
+				// temp file left = killed mid-rewrite, before the rename
+				if tmps, _ := filepath.Glob(filepath.Join(dir, "*.tmp")); len(tmps) > 0 {
+					midRewrite++
+				}
 
 				q := startServer(t, bin, dir, policy)
 				present := verify(t, q.addr, round, sent, acked)
@@ -209,7 +228,7 @@ func TestCrashRecovery(t *testing.T) {
 					t.Fatalf("round %d failed; server output:\n%s", round, q.output())
 				}
 			}
-			t.Logf("%d rounds: %d writes acknowledged, %d present after crashes", crashRounds, totalAcked, totalPresent)
+			t.Logf("%d rounds: %d writes acknowledged, %d present after crashes; %d kills mid-rewrite", crashRounds, totalAcked, totalPresent, midRewrite)
 		})
 	}
 }

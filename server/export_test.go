@@ -32,3 +32,8 @@ func (s *Server) UseAOF(a *persist.AOF) {
 func (s *Server) SetFatal(fn func(error)) {
 	s.fatal = fn
 }
+
+// FlushAOF hands buffered records to the OS, as replies would.
+func (s *Server) FlushAOF() error {
+	return s.aof.Flush()
+}
