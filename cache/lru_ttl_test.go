@@ -166,9 +166,25 @@ func TestEachSkipsExpired(t *testing.T) {
 	clk.Advance(2 * time.Second)
 
 	var got []string
-	c.Each(func(k, v string) { got = append(got, k) })
+	c.Each(func(k, v string, _ time.Time) { got = append(got, k) })
 	if len(got) != 1 || got[0] != "live" {
 		t.Errorf("Each visited %q; want [live]", got)
+	}
+}
+
+func TestEachPassesExpiry(t *testing.T) {
+	c, clk := newTTLCache(4)
+	at := clk.Now().Add(time.Minute)
+	c.Set("plain", "1")
+	c.SetWithExpiry("ttl", "2", at)
+
+	got := map[string]time.Time{}
+	c.Each(func(k, v string, expireAt time.Time) { got[k] = expireAt })
+	if !got["plain"].IsZero() {
+		t.Errorf("plain key expiry = %v; want zero time", got["plain"])
+	}
+	if !got["ttl"].Equal(at) {
+		t.Errorf("ttl key expiry = %v; want %v", got["ttl"], at)
 	}
 }
 

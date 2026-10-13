@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -96,6 +97,44 @@ func TestTTLCommands(t *testing.T) {
 		clk.Advance(st.advance)
 		if got := s.Execute(st.args); got != st.want {
 			t.Errorf("step %d: Execute(%q) = %#v; want %#v", i, st.args, got, st.want)
+		}
+	}
+}
+
+// TTLs survive save/load as absolute times; keys dead by load time vanish
+func TestSnapshotKeepsTTL(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dump.txt")
+	clk := &fakeClock{t: time.UnixMilli(1_700_000_000_000)}
+
+	src := server.New(cache.NewLRUCache(10, cache.WithClock(clk.Now)))
+	for _, args := range [][]string{
+		{"SET", "plain", "1"},
+		{"SET", "long", "2", "EX", "100"},
+		{"SET", "short", "3", "PX", "500"},
+	} {
+		src.Execute(args)
+	}
+	if err := src.SaveSnapshot(path); err != nil {
+		t.Fatal(err)
+	}
+
+	// "downtime": 2s pass before restart; short died meanwhile
+	clk.Advance(2 * time.Second)
+	dst := server.New(cache.NewLRUCache(10, cache.WithClock(clk.Now)))
+	if err := dst.LoadSnapshot(path); err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range []struct {
+		args []string
+		want resp.Reply
+	}{
+		{[]string{"TTL", "plain"}, resp.Integer(-1)},
+		{[]string{"PTTL", "long"}, resp.Integer(98_000)}, // absolute: downtime counted
+		{[]string{"GET", "long"}, resp.BulkString("2")},
+		{[]string{"TTL", "short"}, resp.Integer(-2)},
+	} {
+		if got := dst.Execute(st.args); got != st.want {
+			t.Errorf("after reload, Execute(%q) = %#v; want %#v", st.args, got, st.want)
 		}
 	}
 }

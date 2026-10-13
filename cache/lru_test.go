@@ -3,6 +3,7 @@ package cache_test
 import (
 	"reflect"
 	"testing"
+	"time"
 
 	"mini-redis/cache"
 )
@@ -154,7 +155,7 @@ func TestEachVisitsLeastRecentFirst(t *testing.T) {
 	c.Get("a") // recency now a, c, b
 
 	var got []string
-	c.Each(func(k, v string) { got = append(got, k+"="+v) })
+	c.Each(func(k, v string, _ time.Time) { got = append(got, k+"="+v) })
 	// snapshot replays in this order: same recency rebuilt
 	want := []string{"b=2", "c=3", "a=1"}
 	if !reflect.DeepEqual(got, want) {
