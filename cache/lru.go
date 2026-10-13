@@ -329,7 +329,19 @@ type Entry struct {
 func (c *LRUCache) Entries() []Entry {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	return c.entriesLocked()
+}
 
+// Exclusive runs fn on a copy of live keys while blocking every cache
+// operation, reads included: no change can slip in until fn returns.
+// fn must not call the cache.
+func (c *LRUCache) Exclusive(fn func([]Entry) error) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return fn(c.entriesLocked())
+}
+
+func (c *LRUCache) entriesLocked() []Entry {
 	out := make([]Entry, 0, c.size)
 	for curr := c.tail.prev; curr != c.head; curr = curr.prev {
 		e := Entry{Key: curr.key, Value: curr.value}

@@ -22,6 +22,7 @@ type Server struct {
 	snapshotFile string // "" = SAVE disabled
 
 	aof     *persist.AOF // nil = no append-only log
+	aofPath string
 	fsync   Fsync
 	scratch []byte // record encoding; used under cache lock
 	// log can't be written: memory and disk would diverge, so stop
@@ -95,8 +96,14 @@ func (s *Server) SaveSnapshot(path string) error {
 // Works on a copy: no cache lock held during I/O.
 // TTL saved as absolute PXAT: downtime counts against it.
 func (s *Server) writeSnapshot(w io.Writer) error {
+	return writeEntries(w, s.cache.Entries())
+}
+
+// writeEntries writes one SET per entry; snapshot and AOF rewrite
+// share this format, so one loader reads both.
+func writeEntries(w io.Writer, entries []cache.Entry) error {
 	var buf []byte
-	for _, e := range s.cache.Entries() {
+	for _, e := range entries {
 		if e.ExpireAt.IsZero() {
 			buf = resp.AppendArray(buf[:0], "SET", e.Key, e.Value)
 		} else {
@@ -125,7 +132,7 @@ func (s *Server) save(args []string) resp.Reply {
 
 // Execute only knows about Redis logic.
 // Its job: take a command's args -> return a reply.
-// Ideally command dispatcher is preferred, but here we have only 10 commands, so swith case is fine.
+// Ideally command dispatcher is preferred, but here we have only 11 commands, so swith case is fine.
 // Bigger commands live in their own funcs (ttl.go); switch only dispatches.
 func (s *Server) Execute(args []string) resp.Reply {
 	if len(args) == 0 {
@@ -177,6 +184,8 @@ func (s *Server) Execute(args []string) resp.Reply {
 
 	case "SAVE":
 		return s.save(args)
+	case "BGREWRITEAOF":
+		return s.rewriteAOF(args)
 
 	case "PERSIST":
 		if len(args) != 2 {

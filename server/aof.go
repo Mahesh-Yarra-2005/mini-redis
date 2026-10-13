@@ -74,7 +74,7 @@ func (s *Server) EnableAOF(path string) error {
 	if err != nil {
 		return err
 	}
-	s.aof = aof
+	s.aof, s.aofPath = aof, path
 	// installed only now: replay above never re-logged itself
 	s.cache.SetLogger(s.logChange)
 	return nil
@@ -151,6 +151,27 @@ func (s *Server) RunAOFSync(ctx context.Context) {
 		return
 	}
 	s.aof.RunSyncEvery(ctx, time.Second, s.fatal)
+}
+
+// rewriteAOF compacts the log to one record per live key.
+// Stop-the-world: all clients wait; fine for small caches. Redis 7
+// avoids the pause with a multi-part AOF (Phase 6 stretch).
+func (s *Server) rewriteAOF(args []string) resp.Reply {
+	if len(args) != 1 {
+		return wrongArgs(args[0])
+	}
+	if s.aof == nil {
+		return resp.Error("ERR append only file is disabled")
+	}
+	err := s.cache.Exclusive(func(entries []cache.Entry) error {
+		return s.aof.Rewrite(s.aofPath, func(w io.Writer) error {
+			return writeEntries(w, entries)
+		})
+	})
+	if err != nil {
+		return resp.Error("ERR " + err.Error())
+	}
+	return resp.SimpleString("OK")
 }
 
 // CloseAOF flushes, fsyncs and closes the log. Call after Shutdown.

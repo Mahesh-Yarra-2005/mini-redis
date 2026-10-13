@@ -1,12 +1,25 @@
 package persist
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 )
+
+// rewriteHook lets tests fail a rewrite at a step; nil in production.
+var rewriteHook func(step string) error
+
+func hook(step string) error {
+	if rewriteHook == nil {
+		return nil
+	}
+	return rewriteHook(step)
+}
 
 // File is what the AOF needs from a file; tests fake it.
 type File interface {
@@ -145,6 +158,77 @@ func (a *AOF) RunSyncEvery(ctx context.Context, interval time.Duration, onErr fu
 			}
 		}
 	}
+}
+
+// Rewrite replaces the log at path with what write produces and
+// switches appends to it. Caller blocks all changes meanwhile.
+// Failure before the rename: old log untouched and still live.
+func (a *AOF) Rewrite(path string, write func(io.Writer) error) (err error) {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	renamed := false
+	defer func() {
+		if err != nil && !renamed {
+			tmp.Close()
+			os.Remove(tmp.Name())
+		}
+	}()
+
+	w := bufio.NewWriter(tmp)
+	if err = write(w); err != nil {
+		return err
+	}
+	if err = w.Flush(); err != nil {
+		return err
+	}
+	if err = tmp.Sync(); err != nil {
+		return err
+	}
+	if err = hook("synced"); err != nil {
+		return err
+	}
+	size, err := tmp.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return err
+	}
+	// reopen for appending before rename: fd follows the file, not
+	// the name, so after rename it already points at the live log
+	next, err := os.OpenFile(tmp.Name(), os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		return err
+	}
+	tmp.Close()
+	if err = hook("rename"); err == nil {
+		err = os.Rename(tmp.Name(), path)
+	}
+	if err != nil {
+		next.Close()
+		return err
+	}
+	renamed = true
+
+	a.syncMu.Lock()
+	a.mu.Lock()
+	// pending records: changes already in new file, replies not yet
+	// sent (they wait for a flush). Safe to drop from the old file.
+	old := a.f
+	a.f, a.buf, a.written, a.synced = next, a.buf[:0], size, size
+	a.mu.Unlock()
+	a.syncMu.Unlock()
+	old.Close()
+
+	// rename not durable until dir synced; live log already switched,
+	// so a failure here leaves the log broken: next write stops server
+	if err = SyncDir(dir); err != nil {
+		a.mu.Lock()
+		a.err = fmt.Errorf("aof rewrite: %w", err)
+		a.mu.Unlock()
+		return a.err
+	}
+	return nil
 }
 
 // Close flushes, fsyncs and closes the log.
