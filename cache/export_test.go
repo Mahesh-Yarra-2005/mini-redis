@@ -3,7 +3,7 @@ package cache
 import "fmt"
 
 // test-only: compiled only by go test, visible to cache_test.
-// CheckInvariants verifies list, data and expires agree.
+// CheckInvariants verifies list, data and expiring agree.
 func (c *LRUCache) CheckInvariants() error {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -27,15 +27,30 @@ func (c *LRUCache) CheckInvariants() error {
 	if listLen != c.size {
 		return fmt.Errorf("list has %d nodes, size is %d", listLen, c.size)
 	}
+	ttlKeys := 0
 	for k, n := range c.data {
-		if _, inExpires := c.expires[k]; inExpires != (n.expireAt != 0) {
-			return fmt.Errorf("key %q: expireAt %d but in expires = %v", k, n.expireAt, inExpires)
+		if n.expireAt == 0 {
+			continue
+		}
+		ttlKeys++
+		if n.expIdx < 0 || n.expIdx >= len(c.expiring) || c.expiring[n.expIdx] != n {
+			return fmt.Errorf("key %q has TTL but expiring[%d] is not it", k, n.expIdx)
 		}
 	}
-	for k, n := range c.expires {
-		if c.data[k] != n {
-			return fmt.Errorf("expires has %q, data does not", k)
-		}
+	if ttlKeys != len(c.expiring) {
+		return fmt.Errorf("%d keys have a TTL, expiring holds %d", ttlKeys, len(c.expiring))
 	}
 	return nil
+}
+
+// Len counts stored entries, dead ones included (no lazy delete).
+func (c *LRUCache) Len() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.size
+}
+
+// ExpireCycle runs one sweeper tick without a ticker.
+func (c *LRUCache) ExpireCycle() int {
+	return c.expireCycle()
 }

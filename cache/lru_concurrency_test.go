@@ -1,6 +1,7 @@
 package cache_test
 
 import (
+	"context"
 	"fmt"
 	"math/rand/v2"
 	"sync"
@@ -18,6 +19,11 @@ func TestConcurrentAccess(t *testing.T) {
 	)
 	c, clk := newTTLCache(capacity)
 	keys := makeKeys(keyspace)
+
+	// sweeper competes with clients for the lock
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.RunExpiry(ctx, time.Millisecond)
 
 	var wg sync.WaitGroup
 	for g := 0; g < goroutines; g++ {
