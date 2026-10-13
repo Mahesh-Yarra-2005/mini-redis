@@ -87,6 +87,13 @@ Flags (all optional):
 | `-port` | `8080` | TCP port; `0` picks a free one and prints it |
 | `-dir` | `.` | directory for the snapshot file |
 | `-capacity` | `100` | maximum number of keys before LRU eviction |
+| `-appendonly` | `true` | log every write to `appendonly.aof` and rebuild state from it at startup |
+
+With `-appendonly` (the default), every change is appended to `appendonly.aof` before the
+client gets its reply, so a crash of the server process loses no acknowledged write. On
+startup the log is replayed; if the last record was only half-written when the process died,
+it is cut off, while damage anywhere earlier stops the server with an error. On the first start
+with the log enabled, an existing `dump.txt` is imported into the log.
 
 `SAVE` writes a snapshot on demand. The snapshot is always written to a temporary file,
 fsynced and renamed over the old one, so a crash during a save never leaves a half-written

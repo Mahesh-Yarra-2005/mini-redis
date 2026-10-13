@@ -418,3 +418,116 @@ Check questions:
 1. Why does the temp file have to be in the same directory as the target?
 2. Why fsync the directory after the rename, when the file was already fsynced?
 3. How does closing a connection let `Shutdown` know that no more writes can arrive?
+
+## 3.2 Change records, AOF append, replay
+
+Built:
+- `cache`:
+  - `Change{Key, Value, ExpireAt, Deleted}` and `SetLogger(fn)`.
+  - `logSet` and `logDel` are called inside the lock from `set` (including evictions and past-expiry removals), `Del`, `Expire` and `Persist`, only when something actually changed.
+  - The shared `remove()` does not log, so lazy and sweeper expiry deletions stay silent.
+- `persist/aof.go`:
+  - `AOF` with `Append` (copy into an in-memory buffer), `Flush` (write the buffer to the OS), `End` and `Close` (flush, fsync, close).
+  - It reaches the file through a `File` interface so tests can fake a failing disk.
+  - Errors are sticky: after one failed write, every later flush fails.
+- `resp`: `NewStrictReader` (RESP arrays only) and `Offset()` (bytes consumed by complete commands).
+- `server/aof.go`:
+  - `EnableAOF(path)`: replay or migrate, open the log, then install the logger.
+  - `replayAOF`: truncates a partial last record and refuses on damage earlier in the file.
+  - `logChange` encodes records; `logBeforeReply` flushes; `CloseAOF`.
+- `server/conn.go`: the log is flushed before replies leave.
+- `main.go`: new flag `-appendonly` (default true). With it, startup loads the AOF and shutdown flushes, fsyncs and closes it instead of writing `dump.txt`.
+
+The log format, for this history (capacity 1):
+```
+SET a 1 EX 10   ->  SET a 1 PXAT 1700000010000
+PERSIST a       ->  SET a 1
+EXPIRE a 5      ->  SET a 1 PXAT 1700000005000
+GET a           ->  (nothing)
+DEL nope        ->  (nothing)
+SET b 2         ->  DEL a        (eviction)
+                    SET b 2
+EXPIRE b 0      ->  DEL b
+```
+Every record says what a key is now, never how it changed. So replaying a record doesn't depend on the records before it, which makes replay after any amount of downtime correct (see "Phase 3 design review", bug 1).
+
+Key decisions:
+- Log order = apply order:
+  - Records are produced inside the cache's lock, the same critical section that applies the change.
+  - Two clients writing the same key can never have their records swapped in the log.
+  - No extra server-wide lock is needed.
+- Layers:
+  - The cache produces `Change` values.
+  - The server turns them into RESP bytes, with a scratch buffer that is safe because only the lock holder uses it.
+  - `persist` writes bytes.
+  - None of them knows the other's job.
+- Write before reply, batched:
+  - Replies collect in the connection's 4 KB `bufio.Writer`. The log is flushed to the OS right before that buffer goes out: at the end of a pipelined batch, or earlier if the next reply would overflow the buffer (`len(out) > w.Available()`).
+  - So a client never sees `+OK` for a write the OS doesn't have yet, and a batch costs one log write, not one per command.
+- Replay never logs:
+  - The logger is installed only after replay finishes.
+  - Not a flag that gets switched on and off: a "skip logging" flag that one path forgets to set is exactly how a replay ends up appending to the file it reads.
+- Torn tail vs corruption:
+  - A crash during an append can only damage the end of the file, so a partial last record (`io.ErrUnexpectedEOF`) is cut off at the last complete record, the truncation is fsynced, and startup continues.
+  - Anything malformed before that cannot come from a crash during an append, so startup stops and leaves the file untouched for inspection.
+- Strict parsing:
+  - After a power loss some filesystems leave stale or zeroed bytes past the old end of the file.
+  - A stray line like `SET x 1` must not be replayed as a command, so log files accept only RESP arrays. Old inline `dump.txt` files are still read with the normal parser.
+- Byte offset:
+  - `bufio` reads ahead, so "bytes read from the file" is not "bytes parsed".
+  - The reader counts bytes pulled from the file and subtracts what is still sitting unparsed in the buffer.
+- A failed write:
+  - It may leave half a record in the file. `Flush` truncates back to the last good size and marks the log broken.
+  - The server then calls its fatal hook and exits: memory already holds a change the log does not, and carrying on would let them drift apart silently.
+- Migration: with no AOF yet, the server loads `dump.txt` if there is one and writes the whole state as the first content of the AOF (atomically). Otherwise, on the next start the AOF would win and those keys would be gone.
+- Not logged: recency. Replay rebuilds keys, values and expiry times, not LRU order. Redis does not persist it either.
+
+Bugs found while building:
+- A failing write-before-reply test turned out to be a test bug: its cache held 10 keys, so the 11th `SET` evicted `k0`, and the server correctly logged `DEL k0`. The test's expectation was wrong, not the server.
+- A mutation check found a test gap:
+  - Installing the logger before replay was not caught, because the wrongly logged records were still in the in-memory buffer when the test measured the file.
+  - The property test now closes the replayed server's log before comparing the size, and catches it.
+- A 3.1 test was flaky:
+  - A client that connects just before `Shutdown` may still be in the kernel's accept queue. Closing the listener then resets its connection (`connection reset by peer`) instead of closing it cleanly (EOF).
+  - Both mean "closed". The test now accepts either and still fails if the connection stays open.
+
+Verified:
+- `go vet`, `gofmt` and `go test -race -count=2 ./...` are clean.
+- Replay-equivalence property test, the key test:
+  - 200 random seeds of 300 operations each on a fake clock at capacity 4, mixing every SET option, past `PXAT`, `DEL` of several keys, `EXPIRE` with 0 and negatives, `PEXPIRE`, `PERSIST`, `GET`, sweeper rounds and clock jumps.
+  - Then up to 5 seconds of downtime and a replay into a new server: the state matches exactly every time, and the file does not grow.
+- Named regression tests for both review scenarios (`PERSIST` after downtime, eviction next to an expired key).
+- Torn tail at every byte offset of a 4-record log (a cut at each of its 125 positions): the state equals the complete records, and the file is truncated exactly at the last one.
+- Corruption tests: a flipped byte, an inline line or an unknown command in the middle of the file each stop startup and leave the file unchanged.
+- Migration test, record-format test, and a TCP test that reads the AOF after each reply.
+- Mutation checks, each caught:
+
+| Mutation | Caught by |
+|----------|-----------|
+| eviction not logged | property test, record-format test |
+| `PERSIST` not logged | `PERSIST`-after-downtime test, property test, record-format test |
+| torn tail not truncated | torn-tail test |
+| logger installed before replay | property test (after the fix above) |
+| no log flush before the reply | write-before-reply test |
+
+- Manual run:
+  1. Start with a legacy `dump.txt`.
+  2. Write a value with a space, a TTL key, a `PERSIST`ed key and a deleted key.
+  3. `kill -9`, restart.
+  4. All correct: the legacy key was migrated and the TTL continued from 60 to 58.
+
+Cost (`redis-benchmark -t set`, 50 clients, random keys, capacity 100,000; fsync not involved yet):
+
+| | no pipelining | `-P 16` |
+|---|---|---|
+| AOF off | 76.7k/s | 711k/s |
+| AOF on | 62.5k/s (-18%) | 461k/s (-35%) |
+
+Pipelined throughput suffers more because all 50 clients now take turns on the log's lock and each batch makes its own `write` system call. 3.3 measures the fsync policies on top of this.
+
+Small observation: the AOF file is created with permissions 0600 (owner only), because `os.CreateTemp` uses that mode. Stricter than before, and reasonable for a data file.
+
+Check questions:
+1. Why is `PERSIST k` logged as `SET k v`, and what breaks if it is logged as `PERSIST k`?
+2. Why must log records be produced inside the cache lock rather than after it?
+3. Why is a damaged last record repaired, but a damaged middle record fatal?
