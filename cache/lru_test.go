@@ -3,7 +3,6 @@ package cache_test
 import (
 	"reflect"
 	"testing"
-	"time"
 
 	"mini-redis/cache"
 )
@@ -147,7 +146,7 @@ func TestNewLRUCacheRejectsCapacityBelowOne(t *testing.T) {
 	}
 }
 
-func TestEachVisitsLeastRecentFirst(t *testing.T) {
+func TestEntriesLeastRecentFirst(t *testing.T) {
 	c := cache.NewLRUCache(3)
 	c.Set("a", "1")
 	c.Set("b", "2")
@@ -155,10 +154,12 @@ func TestEachVisitsLeastRecentFirst(t *testing.T) {
 	c.Get("a") // recency now a, c, b
 
 	var got []string
-	c.Each(func(k, v string, _ time.Time) { got = append(got, k+"="+v) })
+	for _, e := range c.Entries() {
+		got = append(got, e.Key+"="+e.Value)
+	}
 	// snapshot replays in this order: same recency rebuilt
 	want := []string{"b=2", "c=3", "a=1"}
 	if !reflect.DeepEqual(got, want) {
-		t.Errorf("Each order = %q; want %q", got, want)
+		t.Errorf("Entries order = %q; want %q", got, want)
 	}
 }

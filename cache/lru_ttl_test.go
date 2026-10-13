@@ -159,32 +159,45 @@ func TestExpiredKeyFreesSlotWhenTouched(t *testing.T) {
 	}
 }
 
-func TestEachSkipsExpired(t *testing.T) {
+func TestEntriesSkipsExpired(t *testing.T) {
 	c, clk := newTTLCache(4)
 	c.Set("live", "1")
 	c.SetWithExpiry("dead", "2", clk.Now().Add(time.Second))
 	clk.Advance(2 * time.Second)
 
-	var got []string
-	c.Each(func(k, v string, _ time.Time) { got = append(got, k) })
-	if len(got) != 1 || got[0] != "live" {
-		t.Errorf("Each visited %q; want [live]", got)
+	got := c.Entries()
+	if len(got) != 1 || got[0].Key != "live" {
+		t.Errorf("Entries = %+v; want only live", got)
 	}
 }
 
-func TestEachPassesExpiry(t *testing.T) {
+func TestEntriesCarryExpiry(t *testing.T) {
 	c, clk := newTTLCache(4)
 	at := clk.Now().Add(time.Minute)
 	c.Set("plain", "1")
 	c.SetWithExpiry("ttl", "2", at)
 
 	got := map[string]time.Time{}
-	c.Each(func(k, v string, expireAt time.Time) { got[k] = expireAt })
+	for _, e := range c.Entries() {
+		got[e.Key] = e.ExpireAt
+	}
 	if !got["plain"].IsZero() {
 		t.Errorf("plain key expiry = %v; want zero time", got["plain"])
 	}
 	if !got["ttl"].Equal(at) {
 		t.Errorf("ttl key expiry = %v; want %v", got["ttl"], at)
+	}
+}
+
+// copy, not a view: later changes don't leak into it
+func TestEntriesIsACopy(t *testing.T) {
+	c, _ := newTTLCache(4)
+	c.Set("a", "1")
+	snap := c.Entries()
+	c.Set("a", "2")
+	c.Del("a")
+	if len(snap) != 1 || snap[0].Value != "1" {
+		t.Errorf("snapshot = %+v; want [a=1] unchanged", snap)
 	}
 }
 
