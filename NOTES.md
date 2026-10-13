@@ -602,7 +602,23 @@ Verified:
 
 - Manual run: each policy starts, logs a key and shuts down cleanly; after three restarts with different policies, all three keys are there.
 
-Benchmark: pending (the machine was on battery at 11%, which throttles the CPU and would distort the numbers).
+Benchmark (`redis-benchmark -t set`, random keys, capacity 100,000, Apple M1 on AC power; raw output in `bench/phase-3.txt`). The first run was postponed because the machine was on battery at 11%, which throttles the CPU.
+
+| Configuration | 50 clients | 50 clients, `-P 16` | p50 latency (no pipelining) |
+|---------------|-----------|---------------------|-----------------------------|
+| AOF off | 81.6k/s | 820k/s | 0.32 ms |
+| `no` | 67.2k/s | 526k/s | 0.74 ms |
+| `everysec` | 66.2k/s | 458k/s | 0.79 ms |
+| `always` | 6.3k/s | 99.5k/s | 7.6 ms |
+| `always`, 1 client | 261/s | – | 3.96 ms |
+
+What the numbers say:
+- One client under `always` gets 261 writes per second, matching the prediction from the measured 3.7 ms `F_FULLFSYNC` (about 270). Every write waits for its own full fsync.
+- 50 clients under `always` get 6,300 writes per second, 24 times more, on the same disk. That is group commit: each fsync covers about 23 writes that queued up while the previous one ran. The p50 latency of 7.6 ms is about two fsyncs: wait for the one in progress, then the one that covers you.
+- With pipelining, each client sends 16 commands per batch and the server syncs once per batch, so one fsync covers hundreds of writes: about 100k durable writes per second.
+- `everysec` costs almost nothing over `no` without pipelining (66.2k vs 67.2k), because the once-a-second fsync is off the reply path. With pipelining it costs 13% (458k vs 526k): the background fsync briefly competes with the batches for the log's locks.
+- Logging itself (`no` vs AOF off) costs 18% without pipelining and 36% with it, as measured in 3.2.
+- This is why `everysec` is Redis's default: nearly the speed of no fsync, losing at most about a second on power loss.
 
 Check questions:
 1. Why is `always` capped near 270 writes per second for a single client on this Mac?

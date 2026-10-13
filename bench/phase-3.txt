@@ -1,0 +1,10 @@
+# redis-benchmark -t set -n 200000 -r 100000, capacity 100000, Apple M1, AC power
+-appendonly=false      -c 50 -P 1  SET: 81632.65 requests per second, p50=0.319 msec
+-appendonly=false      -c 50 -P 16 SET: 819672.12 requests per second, p50=0.607 msec
+-appendfsync=no        -c 50 -P 1  SET: 67181.73 requests per second, p50=0.735 msec
+-appendfsync=no        -c 50 -P 16 SET: 526315.81 requests per second, p50=1.095 msec
+-appendfsync=everysec  -c 50 -P 1  SET: 66203.24 requests per second, p50=0.791 msec
+-appendfsync=everysec  -c 50 -P 16 SET: 457665.91 requests per second, p50=1.303 msec
+-appendfsync=always    -c 50 -P 1  SET: 6297.63 requests per second, p50=7.639 msec
+-appendfsync=always    -c 50 -P 16 SET: 99453.02 requests per second, p50=7.623 msec
+-appendfsync=always    -c 1  -P 1  SET: 261.10 requests per second, p50=3.959 msec
