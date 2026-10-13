@@ -10,6 +10,7 @@ type Node struct {
 	key      string
 	value    string
 	expireAt int64 // unix ms; 0 = never
+	expIdx   int   // slot in expiring; valid only if expireAt != 0
 	prev     *Node
 	next     *Node
 }
@@ -18,7 +19,8 @@ type LRUCache struct {
 	capacity int
 	size     int
 	data     map[string]*Node
-	expires  map[string]*Node // only keys with TTL; sweeper samples it
+	expiring []*Node // only keys with TTL; sweeper scans it
+	cursor   int     // sweeper resumes here next round
 	head     *Node
 	tail     *Node
 	now      func() time.Time
@@ -47,7 +49,6 @@ func NewLRUCache(capacity int, opts ...Option) *LRUCache {
 		capacity: capacity,
 		size:     0,
 		data:     make(map[string]*Node),
-		expires:  make(map[string]*Node),
 		head:     head,
 		tail:     tail,
 		now:      time.Now,
@@ -82,27 +83,41 @@ func (c *LRUCache) deleteNode(node *Node) {
 	// no references, go's GC will automatically clear it.
 }
 
-// remove drops node from list, data and expires.
-// Every deletion path goes here: maps never disagree.
+// remove drops node from list, data and expiring.
+// Every deletion path goes here: structures never disagree.
 func (c *LRUCache) remove(node *Node) {
 	c.deleteNode(node)
 	delete(c.data, node.key)
-	delete(c.expires, node.key)
+	if node.expireAt != 0 {
+		c.unindex(node)
+	}
 	c.size--
 }
 
-// setExpiry keeps node and expires index in sync.
-// Map touched only on change: plain Set skips it.
+// setExpiry keeps node and expiring index in sync.
+// Index touched only on change: plain Set skips it.
 func (c *LRUCache) setExpiry(node *Node, expireAt int64) {
-	if expireAt == node.expireAt {
+	switch {
+	case expireAt == node.expireAt:
 		return
+	case node.expireAt == 0: // gains a TTL
+		node.expIdx = len(c.expiring)
+		c.expiring = append(c.expiring, node)
+	case expireAt == 0: // loses its TTL
+		c.unindex(node)
 	}
 	node.expireAt = expireAt
-	if expireAt == 0 {
-		delete(c.expires, node.key)
-	} else {
-		c.expires[node.key] = node
-	}
+}
+
+// unindex removes node from expiring in O(1):
+// last element fills its slot.
+func (c *LRUCache) unindex(node *Node) {
+	last := len(c.expiring) - 1
+	moved := c.expiring[last]
+	c.expiring[node.expIdx] = moved
+	moved.expIdx = node.expIdx
+	c.expiring[last] = nil // drop ref so GC can free node
+	c.expiring = c.expiring[:last]
 }
 
 // pastDue: dead once clock passes expireAt, as in Redis.
