@@ -1,16 +1,46 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"mini-redis/cache"
 	"mini-redis/persist"
 	"mini-redis/resp"
 )
+
+// Fsync is when the log is forced to disk, as Redis's appendfsync.
+type Fsync int
+
+const (
+	FsyncEverySec Fsync = iota // default: lose at most ~1s on power loss
+	FsyncAlways                // fsync before every reply batch
+	FsyncNo                    // OS decides; process crash still safe
+)
+
+func (f Fsync) String() string {
+	return [...]string{"everysec", "always", "no"}[f]
+}
+
+// ParseFsync reads a policy name: always, everysec or no.
+func ParseFsync(name string) (Fsync, error) {
+	for _, f := range []Fsync{FsyncEverySec, FsyncAlways, FsyncNo} {
+		if f.String() == name {
+			return f, nil
+		}
+	}
+	return 0, fmt.Errorf("unknown fsync policy %q (want always, everysec or no)", name)
+}
+
+// WithFsync sets the log's fsync policy.
+func WithFsync(f Fsync) Option {
+	return func(s *Server) { s.fsync = f }
+}
 
 // EnableAOF loads state from the log at path, then logs every change.
 // No log yet: legacy snapshot (if any) becomes its first content.
@@ -103,9 +133,24 @@ func (s *Server) logBeforeReply() {
 	if s.aof == nil {
 		return
 	}
-	if err := s.aof.Flush(); err != nil {
+	var err error
+	if s.fsync == FsyncAlways {
+		// End, not "my record": covers everything appended so far
+		err = s.aof.SyncUpTo(s.aof.End())
+	} else {
+		err = s.aof.Flush()
+	}
+	if err != nil {
 		s.fatal(err)
 	}
+}
+
+// RunAOFSync fsyncs once a second under everysec, until ctx ends.
+func (s *Server) RunAOFSync(ctx context.Context) {
+	if s.aof == nil || s.fsync != FsyncEverySec {
+		return
+	}
+	s.aof.RunSyncEvery(ctx, time.Second, s.fatal)
 }
 
 // CloseAOF flushes, fsyncs and closes the log. Call after Shutdown.

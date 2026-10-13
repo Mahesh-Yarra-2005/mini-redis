@@ -22,7 +22,8 @@ type Server struct {
 	snapshotFile string // "" = SAVE disabled
 
 	aof     *persist.AOF // nil = no append-only log
-	scratch []byte       // record encoding; used under cache lock
+	fsync   Fsync
+	scratch []byte // record encoding; used under cache lock
 	// log can't be written: memory and disk would diverge, so stop
 	fatal func(error)
 

@@ -25,7 +25,14 @@ func main() {
 	port := flag.Int("port", 8080, "TCP port; 0 picks a free one")
 	capacity := flag.Int("capacity", 100, "max keys before LRU eviction")
 	appendOnly := flag.Bool("appendonly", true, "log every write to appendonly.aof")
+	appendFsync := flag.String("appendfsync", "everysec", "when to fsync the log: always, everysec or no")
 	flag.Parse()
+
+	fsync, err := server.ParseFsync(*appendFsync)
+	if err != nil {
+		fmt.Println(err)
+		os.Exit(2)
+	}
 
 	fmt.Println("TS : Starting the Redis-lite")
 
@@ -35,7 +42,7 @@ func main() {
 
 	snapshotFile := filepath.Join(*dir, snapshotName)
 	cacheObj := cache.NewLRUCache(*capacity)
-	srv := server.New(cacheObj, server.WithSnapshotFile(snapshotFile))
+	srv := server.New(cacheObj, server.WithSnapshotFile(snapshotFile), server.WithFsync(fsync))
 
 	// half-written temp files from a crash mid-save
 	if err := persist.RemoveTemp(*dir, snapshotName); err != nil {
@@ -47,7 +54,7 @@ func main() {
 			fmt.Println("Failed to load AOF:", err)
 			os.Exit(1)
 		}
-		fmt.Println("TS : AOF loaded, logging every write")
+		fmt.Println("TS : AOF loaded, logging every write, fsync", fsync)
 	} else if err := srv.LoadSnapshot(snapshotFile); err != nil {
 		fmt.Println("Failed to load snapshot:", err)
 	} else {
@@ -64,6 +71,7 @@ func main() {
 	fmt.Println("TS : Waiting for the client..")
 
 	go cacheObj.RunExpiry(ctx, expiryInterval)
+	go srv.RunAOFSync(ctx) // no-op unless everysec
 	go srv.Serve(listener)
 
 	<-ctx.Done() // sweeper sees same cancel and exits
