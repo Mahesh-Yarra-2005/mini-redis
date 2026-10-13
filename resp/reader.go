@@ -21,12 +21,41 @@ const (
 var ErrProtocol = errors.New("protocol error")
 
 type Reader struct {
-	br *bufio.Reader
+	br     *bufio.Reader
+	src    *countingReader
+	strict bool // arrays only: for log files, not clients
+}
+
+// countingReader tracks bytes pulled from the source.
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
 }
 
 func NewReader(r io.Reader) *Reader {
+	src := &countingReader{r: r}
 	// buffer size = max line: longer line -> ErrBufferFull
-	return &Reader{br: bufio.NewReaderSize(r, maxLine)}
+	return &Reader{br: bufio.NewReaderSize(src, maxLine), src: src}
+}
+
+// NewStrictReader accepts only RESP arrays. For log files:
+// stale bytes after power loss must not parse as inline commands.
+func NewStrictReader(r io.Reader) *Reader {
+	rd := NewReader(r)
+	rd.strict = true
+	return rd
+}
+
+// Offset is bytes consumed by complete commands so far.
+// Pulled minus read-ahead still sitting in the buffer.
+func (r *Reader) Offset() int64 {
+	return r.src.n - int64(r.br.Buffered())
 }
 
 // ReadCommand returns the next command's arguments.
@@ -43,6 +72,9 @@ func (r *Reader) ReadCommand() ([]string, error) {
 				return args, err
 			}
 			continue // *0: nothing to run
+		}
+		if r.strict {
+			return nil, fmt.Errorf("%w: expected '*', got %q", ErrProtocol, line)
 		}
 		if args := strings.Fields(string(line)); len(args) > 0 {
 			return args, nil

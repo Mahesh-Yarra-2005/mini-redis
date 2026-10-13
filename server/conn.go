@@ -91,9 +91,14 @@ func (s *Server) serveClient(conn net.Conn) {
 			return
 		}
 		out = resp.Append(out[:0], s.Execute(args))
+		// reply too big for buffer goes out now: log first
+		if len(out) > w.Available() {
+			s.logBeforeReply()
+		}
 		w.Write(out)
 		// pipelined cmds waiting: batch replies, 1 write per batch
 		if r.Buffered() == 0 {
+			s.logBeforeReply() // one log write per batch too
 			if err := w.Flush(); err != nil {
 				return
 			}

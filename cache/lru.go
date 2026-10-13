@@ -24,6 +24,41 @@ type LRUCache struct {
 	head     *Node
 	tail     *Node
 	now      func() time.Time
+	logger   func(Change) // nil while loading: replay never re-logs
+}
+
+// Change is one key's full new state, for the append-only log.
+// Emitted under the cache lock: log order = apply order.
+type Change struct {
+	Key, Value string
+	ExpireAt   time.Time // zero if no TTL
+	Deleted    bool
+}
+
+// SetLogger installs fn to receive every change. Call once, after
+// loading. fn runs under the cache lock: must be fast, no cache calls.
+func (c *LRUCache) SetLogger(fn func(Change)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.logger = fn
+}
+
+// logSet records node's whole state: value and expiry together.
+func (c *LRUCache) logSet(node *Node) {
+	if c.logger == nil {
+		return
+	}
+	ch := Change{Key: node.key, Value: node.value}
+	if node.expireAt != 0 {
+		ch.ExpireAt = time.UnixMilli(node.expireAt)
+	}
+	c.logger(ch)
+}
+
+func (c *LRUCache) logDel(key string) {
+	if c.logger != nil {
+		c.logger(Change{Key: key, Deleted: true})
+	}
 }
 
 // Option configures a cache at construction.
@@ -187,6 +222,7 @@ func (c *LRUCache) set(key, value string, expireAt int64) {
 	if expireAt != 0 && c.pastDue(expireAt) {
 		if node, exists := c.data[key]; exists {
 			c.remove(node)
+			c.logDel(key)
 		}
 		return
 	}
@@ -195,17 +231,22 @@ func (c *LRUCache) set(key, value string, expireAt int64) {
 		node.value = value
 		c.setExpiry(node, expireAt)
 		c.touch(node)
+		c.logSet(node)
 		return
 	}
 
 	if c.size >= c.capacity {
-		c.remove(c.tail.prev)
+		// eviction logged too, else replay keeps a key we dropped
+		lru := c.tail.prev
+		c.remove(lru)
+		c.logDel(lru.key)
 	}
 	newNode := &Node{key: key, value: value}
 	c.addNode(newNode)
 	c.data[key] = newNode
 	c.size++
 	c.setExpiry(newNode, expireAt)
+	c.logSet(newNode)
 }
 
 func (c *LRUCache) Del(key string) bool {
@@ -218,6 +259,7 @@ func (c *LRUCache) Del(key string) bool {
 	}
 
 	c.remove(node)
+	c.logDel(key)
 
 	return true
 }
@@ -235,10 +277,12 @@ func (c *LRUCache) Expire(key string, at time.Time) bool {
 	expireAt := at.UnixMilli()
 	if c.pastDue(expireAt) {
 		c.remove(node)
+		c.logDel(key)
 		return true
 	}
 	c.setExpiry(node, expireAt)
 	c.touch(node)
+	c.logSet(node)
 	return true
 }
 
@@ -253,6 +297,7 @@ func (c *LRUCache) Persist(key string) bool {
 	}
 	c.setExpiry(node, 0)
 	c.touch(node)
+	c.logSet(node)
 	return true
 }
 

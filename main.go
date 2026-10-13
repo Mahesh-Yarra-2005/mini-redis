@@ -17,12 +17,14 @@ import (
 )
 
 const snapshotName = "dump.txt"
+const aofName = "appendonly.aof"
 const expiryInterval = 100 * time.Millisecond // 10 sweeps/sec, as Redis
 
 func main() {
 	dir := flag.String("dir", ".", "directory for persistence files")
 	port := flag.Int("port", 8080, "TCP port; 0 picks a free one")
 	capacity := flag.Int("capacity", 100, "max keys before LRU eviction")
+	appendOnly := flag.Bool("appendonly", true, "log every write to appendonly.aof")
 	flag.Parse()
 
 	fmt.Println("TS : Starting the Redis-lite")
@@ -39,7 +41,14 @@ func main() {
 	if err := persist.RemoveTemp(*dir, snapshotName); err != nil {
 		fmt.Println("Failed to clean temp files:", err)
 	}
-	if err := srv.LoadSnapshot(snapshotFile); err != nil {
+	if *appendOnly {
+		// AOF is the source of truth; dump.txt only read once to migrate
+		if err := srv.EnableAOF(filepath.Join(*dir, aofName)); err != nil {
+			fmt.Println("Failed to load AOF:", err)
+			os.Exit(1)
+		}
+		fmt.Println("TS : AOF loaded, logging every write")
+	} else if err := srv.LoadSnapshot(snapshotFile); err != nil {
 		fmt.Println("Failed to load snapshot:", err)
 	} else {
 		fmt.Println("TS : Snapshot loaded (if one existed)")
@@ -61,6 +70,14 @@ func main() {
 	fmt.Println("\nTS : Shutdown signal received, closing clients...")
 	// no write may land after this: snapshot then misses nothing
 	srv.Shutdown()
+	if *appendOnly {
+		if err := srv.CloseAOF(); err != nil {
+			fmt.Println("AOF close failed:", err)
+			os.Exit(1)
+		}
+		fmt.Println("TS : AOF flushed and closed")
+		return
+	}
 	fmt.Println("TS : Saving snapshot...")
 	if err := srv.SaveSnapshot(snapshotFile); err != nil {
 		fmt.Println("Snapshot failed:", err)

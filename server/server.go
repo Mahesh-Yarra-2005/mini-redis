@@ -21,6 +21,11 @@ type Server struct {
 	cache        *cache.LRUCache
 	snapshotFile string // "" = SAVE disabled
 
+	aof     *persist.AOF // nil = no append-only log
+	scratch []byte       // record encoding; used under cache lock
+	// log can't be written: memory and disk would diverge, so stop
+	fatal func(error)
+
 	// tracked so Shutdown can close them and wait
 	mu        sync.Mutex
 	closing   bool
@@ -42,6 +47,10 @@ func New(c *cache.LRUCache, opts ...Option) *Server {
 		cache:     c,
 		listeners: make(map[net.Listener]struct{}),
 		conns:     make(map[net.Conn]struct{}),
+		fatal: func(err error) {
+			fmt.Println("FATAL:", err)
+			os.Exit(1)
+		},
 	}
 	for _, opt := range opts {
 		opt(s)
