@@ -273,17 +273,22 @@ func (c *LRUCache) ExpireTime(key string) (time.Time, bool) {
 }
 
 // Each calls fn per entry, least recently used first.
+// expireAt is zero time if no TTL.
 // Holds read lock: fn must not call back into the cache.
-func (c *LRUCache) Each(fn func(key, value string)) {
+func (c *LRUCache) Each(fn func(key, value string, expireAt time.Time)) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
 	for curr := c.tail.prev; curr != c.head; curr = curr.prev {
-		// read lock: can't delete dead keys, only skip
-		if curr.expireAt != 0 && c.pastDue(curr.expireAt) {
-			continue
+		var at time.Time
+		if curr.expireAt != 0 {
+			// read lock: can't delete dead keys, only skip
+			if c.pastDue(curr.expireAt) {
+				continue
+			}
+			at = time.UnixMilli(curr.expireAt)
 		}
-		fn(curr.key, curr.value)
+		fn(curr.key, curr.value, at)
 	}
 }
 

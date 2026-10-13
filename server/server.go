@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"mini-redis/cache"
 	"mini-redis/resp"
@@ -49,6 +51,7 @@ func (s *Server) LoadSnapshot(filename string) error {
 }
 
 // SaveSnapshot writes every key as a RESP SET, least recent first.
+// TTL saved as absolute PXAT: downtime counts against it.
 func (s *Server) SaveSnapshot(filename string) error {
 	file, err := os.Create(filename)
 	if err != nil {
@@ -56,8 +59,13 @@ func (s *Server) SaveSnapshot(filename string) error {
 	}
 	w := bufio.NewWriter(file)
 	var buf []byte
-	s.cache.Each(func(k, v string) {
-		buf = resp.AppendArray(buf[:0], "SET", k, v)
+	s.cache.Each(func(k, v string, expireAt time.Time) {
+		if expireAt.IsZero() {
+			buf = resp.AppendArray(buf[:0], "SET", k, v)
+		} else {
+			ms := strconv.FormatInt(expireAt.UnixMilli(), 10)
+			buf = resp.AppendArray(buf[:0], "SET", k, v, "PXAT", ms)
+		}
 		w.Write(buf) // bufio keeps first error; Flush returns it
 	})
 	if err := w.Flush(); err != nil {
