@@ -272,24 +272,32 @@ func (c *LRUCache) ExpireTime(key string) (time.Time, bool) {
 	return time.UnixMilli(node.expireAt), true
 }
 
-// Each calls fn per entry, least recently used first.
-// expireAt is zero time if no TTL.
-// Holds read lock: fn must not call back into the cache.
-func (c *LRUCache) Each(fn func(key, value string, expireAt time.Time)) {
+// Entry is one live key, copied out of the cache.
+type Entry struct {
+	Key, Value string
+	ExpireAt   time.Time // zero if no TTL
+}
+
+// Entries copies live keys, least recently used first.
+// Strings immutable: copy shares bytes, only headers duplicated.
+// Caller does slow I/O on the copy, lock already released.
+func (c *LRUCache) Entries() []Entry {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
+	out := make([]Entry, 0, c.size)
 	for curr := c.tail.prev; curr != c.head; curr = curr.prev {
-		var at time.Time
+		e := Entry{Key: curr.key, Value: curr.value}
 		if curr.expireAt != 0 {
 			// read lock: can't delete dead keys, only skip
 			if c.pastDue(curr.expireAt) {
 				continue
 			}
-			at = time.UnixMilli(curr.expireAt)
+			e.ExpireAt = time.UnixMilli(curr.expireAt)
 		}
-		fn(curr.key, curr.value, at)
+		out = append(out, e)
 	}
+	return out
 }
 
 // Now is the cache's clock; server uses it so TTLs share one time source.

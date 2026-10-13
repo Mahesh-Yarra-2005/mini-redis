@@ -2,54 +2,69 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
 	"mini-redis/cache"
+	"mini-redis/persist"
 	"mini-redis/server"
 )
 
-const defaultCapacity = 100
-const snapshotFile = "dump.txt"
+const snapshotName = "dump.txt"
 const expiryInterval = 100 * time.Millisecond // 10 sweeps/sec, as Redis
 
 func main() {
+	dir := flag.String("dir", ".", "directory for persistence files")
+	port := flag.Int("port", 8080, "TCP port; 0 picks a free one")
+	capacity := flag.Int("capacity", 100, "max keys before LRU eviction")
+	flag.Parse()
+
 	fmt.Println("TS : Starting the Redis-lite")
 
 	// ctx cancelled on Ctrl+C / SIGTERM / SIGHUP: one stop signal for all
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 
-	cacheObj := cache.NewLRUCache(defaultCapacity)
-	srv := server.New(cacheObj)
+	snapshotFile := filepath.Join(*dir, snapshotName)
+	cacheObj := cache.NewLRUCache(*capacity)
+	srv := server.New(cacheObj, server.WithSnapshotFile(snapshotFile))
 
+	// half-written temp files from a crash mid-save
+	if err := persist.RemoveTemp(*dir, snapshotName); err != nil {
+		fmt.Println("Failed to clean temp files:", err)
+	}
 	if err := srv.LoadSnapshot(snapshotFile); err != nil {
 		fmt.Println("Failed to load snapshot:", err)
 	} else {
 		fmt.Println("TS : Snapshot loaded (if one existed)")
 	}
 
-	listener, err := net.Listen("tcp", ":8080")
+	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", *port))
 	if err != nil {
 		fmt.Println(err)
 		return
 	}
-	fmt.Println("TS : Listening on port 8080...")
+	// real address: matters with -port 0
+	fmt.Println("TS : Listening on", listener.Addr())
 	fmt.Println("TS : Waiting for the client..")
 
 	go cacheObj.RunExpiry(ctx, expiryInterval)
 	go srv.Serve(listener)
 
 	<-ctx.Done() // sweeper sees same cancel and exits
-	fmt.Println("\nTS : Shutdown signal received, saving snapshot...")
+	fmt.Println("\nTS : Shutdown signal received, closing clients...")
+	// no write may land after this: snapshot then misses nothing
+	srv.Shutdown()
+	fmt.Println("TS : Saving snapshot...")
 	if err := srv.SaveSnapshot(snapshotFile); err != nil {
 		fmt.Println("Snapshot failed:", err)
-	} else {
-		fmt.Println("TS : Snapshot saved to", snapshotFile)
+		os.Exit(1)
 	}
-	os.Exit(0)
+	fmt.Println("TS : Snapshot saved to", snapshotFile)
 }

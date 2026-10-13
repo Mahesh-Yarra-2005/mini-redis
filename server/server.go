@@ -1,26 +1,52 @@
 package server
 
 import (
-	"bufio"
 	"fmt"
 	"io"
+	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
+	"sync"
 
 	"mini-redis/cache"
+	"mini-redis/persist"
 	"mini-redis/resp"
 )
 
 // Server holds state shared by all clients.
 // Cache passed in, not global: tests make their own.
 type Server struct {
-	cache *cache.LRUCache
+	cache        *cache.LRUCache
+	snapshotFile string // "" = SAVE disabled
+
+	// tracked so Shutdown can close them and wait
+	mu        sync.Mutex
+	closing   bool
+	listeners map[net.Listener]struct{}
+	conns     map[net.Conn]struct{}
+	clients   sync.WaitGroup
 }
 
-func New(c *cache.LRUCache) *Server {
-	return &Server{cache: c}
+// Option configures a Server at construction.
+type Option func(*Server)
+
+// WithSnapshotFile sets where SAVE writes.
+func WithSnapshotFile(path string) Option {
+	return func(s *Server) { s.snapshotFile = path }
+}
+
+func New(c *cache.LRUCache, opts ...Option) *Server {
+	s := &Server{
+		cache:     c,
+		listeners: make(map[net.Listener]struct{}),
+		conns:     make(map[net.Conn]struct{}),
+	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 // LoadSnapshot replays the snapshot's commands.
@@ -50,34 +76,46 @@ func (s *Server) LoadSnapshot(filename string) error {
 	}
 }
 
-// SaveSnapshot writes every key as a RESP SET, least recent first.
+// SaveSnapshot atomically replaces path with every live key.
+func (s *Server) SaveSnapshot(path string) error {
+	return persist.WriteFileAtomic(filepath.Dir(path), filepath.Base(path), s.writeSnapshot)
+}
+
+// writeSnapshot writes keys as RESP SETs, least recent first.
+// Works on a copy: no cache lock held during I/O.
 // TTL saved as absolute PXAT: downtime counts against it.
-func (s *Server) SaveSnapshot(filename string) error {
-	file, err := os.Create(filename)
-	if err != nil {
-		return err
-	}
-	w := bufio.NewWriter(file)
+func (s *Server) writeSnapshot(w io.Writer) error {
 	var buf []byte
-	s.cache.Each(func(k, v string, expireAt time.Time) {
-		if expireAt.IsZero() {
-			buf = resp.AppendArray(buf[:0], "SET", k, v)
+	for _, e := range s.cache.Entries() {
+		if e.ExpireAt.IsZero() {
+			buf = resp.AppendArray(buf[:0], "SET", e.Key, e.Value)
 		} else {
-			ms := strconv.FormatInt(expireAt.UnixMilli(), 10)
-			buf = resp.AppendArray(buf[:0], "SET", k, v, "PXAT", ms)
+			ms := strconv.FormatInt(e.ExpireAt.UnixMilli(), 10)
+			buf = resp.AppendArray(buf[:0], "SET", e.Key, e.Value, "PXAT", ms)
 		}
-		w.Write(buf) // bufio keeps first error; Flush returns it
-	})
-	if err := w.Flush(); err != nil {
-		file.Close()
-		return err
+		if _, err := w.Write(buf); err != nil {
+			return err
+		}
 	}
-	return file.Close()
+	return nil
+}
+
+func (s *Server) save(args []string) resp.Reply {
+	if len(args) != 1 {
+		return wrongArgs(args[0])
+	}
+	if s.snapshotFile == "" {
+		return resp.Error("ERR no snapshot file configured")
+	}
+	if err := s.SaveSnapshot(s.snapshotFile); err != nil {
+		return resp.Error("ERR " + err.Error())
+	}
+	return resp.SimpleString("OK")
 }
 
 // Execute only knows about Redis logic.
 // Its job: take a command's args -> return a reply.
-// Ideally command dispatcher is preferred, but here we have only 9 commands, so swith case is fine.
+// Ideally command dispatcher is preferred, but here we have only 10 commands, so swith case is fine.
 // Bigger commands live in their own funcs (ttl.go); switch only dispatches.
 func (s *Server) Execute(args []string) resp.Reply {
 	if len(args) == 0 {
@@ -126,6 +164,9 @@ func (s *Server) Execute(args []string) resp.Reply {
 		return s.ttl(args, false)
 	case "PTTL":
 		return s.ttl(args, true)
+
+	case "SAVE":
+		return s.save(args)
 
 	case "PERSIST":
 		if len(args) != 2 {
