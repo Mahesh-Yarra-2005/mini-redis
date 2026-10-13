@@ -2,7 +2,6 @@ package server_test
 
 import (
 	"bufio"
-	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -134,9 +133,12 @@ func TestShutdown(t *testing.T) {
 		t.Fatal("Serve did not return after Shutdown")
 	}
 
-	// server closed our connection
-	if _, err := bufio.NewReader(idle).ReadByte(); err != io.EOF {
-		t.Errorf("read on idle client after Shutdown = %v; want io.EOF", err)
+	// closed: EOF if accepted, reset if still in the kernel's accept
+	// queue when the listener closed. Either way, never left open.
+	idle.SetReadDeadline(time.Now().Add(time.Second))
+	_, err = bufio.NewReader(idle).ReadByte()
+	if ne, ok := err.(net.Error); err == nil || (ok && ne.Timeout()) {
+		t.Errorf("read on idle client after Shutdown = %v; want closed (EOF or reset)", err)
 	}
 
 	if err := s.SaveSnapshot(path); err != nil {
