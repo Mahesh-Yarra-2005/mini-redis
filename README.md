@@ -77,8 +77,20 @@ You should see:
 ```
 TS : Starting the Redis-lite
 TS : Snapshot loaded (if one existed)
-TS : Listening on port 8080...
+TS : Listening on [::]:8080
 ```
+
+Flags (all optional):
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `-port` | `8080` | TCP port; `0` picks a free one and prints it |
+| `-dir` | `.` | directory for the snapshot file |
+| `-capacity` | `100` | maximum number of keys before LRU eviction |
+
+`SAVE` writes a snapshot on demand. The snapshot is always written to a temporary file,
+fsynced and renamed over the old one, so a crash during a save never leaves a half-written
+file.
 
 Then, in another terminal, connect to it. You can either use `nc` directly:
 

@@ -341,3 +341,80 @@ Check questions:
 Keys can expire. `SET ... EX/PX/EXAT/PXAT`, `EXPIRE`, `PEXPIRE`, `TTL`, `PTTL` and `PERSIST` behave as in Redis (with one deliberate difference: an expiry that overflows is rejected instead of silently accepted). Dead keys are removed on access and by a cursor-based background sweeper, and TTLs survive restarts. Keys without a TTL are as fast as before; each key uses 16 more bytes.
 
 Two findings came from measuring instead of assuming: the inlining regression in 2.1, and the biased map sampling in 2.3. Both were invisible in tests that only checked correctness.
+
+## Phase 3 design review
+
+Before any Phase 3 code, the first draft of the design was reviewed specifically for crash windows and replay bugs. It found three ways to lose writes that had already been acknowledged to a client:
+
+1. **Replay after downtime.**
+   - The draft logged commands roughly as sent. Logged: `SET k v PXAT <t+10s>`, then `PERSIST k` (k now lives forever).
+   - Restart one minute later. Replaying the `SET` stores nothing, because its expiry is now in the past. `PERSIST k` then finds no key.
+   - k is gone, although the client was told it was permanent.
+   - Fix: every record sets the key's complete state (`SET k v [PXAT]` or `DEL k`), so a record never depends on the ones before it.
+2. **A rewrite window.**
+   - The draft's multi-file rewrite switched new writes to a new file before the index file (the manifest) pointed to it.
+   - A crash in between would lose every write since the switch.
+   - Fix: a much simpler single-file rewrite; the multi-file design moves to Phase 6 with a two-step commit.
+3. **Deleting before the directory is durable.**
+   - Old files were deleted before the directory change that replaced them was fsynced.
+   - After a power loss the old manifest could reappear, pointing at deleted files.
+   - The simpler design avoids this, and every rename is followed by a directory fsync.
+
+The review also shaped several smaller decisions that appear in the increments below: strict parsing of the log, exiting on fsync errors, syncing before each reply in `always` mode, and the shutdown order.
+
+## 3.1 Plumbing and atomic snapshot
+
+Built:
+- `persist/atomic.go` (new package):
+  - `WriteFileAtomic(dir, name, write)`: write a temp file in the same directory, flush, `Sync`, close, rename over the target, then `SyncDir`.
+  - `SyncDir(dir)`: fsync a directory, with a fallback for filesystems that reject a full sync on directories.
+  - `RemoveTemp(dir, name)`: delete temp files a crash left behind.
+- `cache.Entries()`: copies all live entries (least recent first) under the read lock and returns them. It replaces `Each`.
+- `server`:
+  - `SaveSnapshot` uses `WriteFileAtomic` and writes from the `Entries` copy.
+  - New `SAVE` command.
+  - `WithSnapshotFile` option.
+  - `Shutdown()` stops accepting, closes every client connection and waits for in-flight commands to finish.
+- `main.go`:
+  - Flags `-dir`, `-port` (0 = any free port), `-capacity`.
+  - Removes stale temp files at startup and prints the real listening address.
+  - New shutdown order: `Shutdown()` first, then the snapshot. A failed snapshot exits with status 1.
+
+Why each step of the atomic write exists:
+1. **Temp file in the same directory.** The real file is never opened for writing, so it is never half-written. Same directory, because `rename` is only atomic within one filesystem.
+2. **`Sync` the temp file before renaming.** Otherwise, after a power loss, the new name could point to a file whose data never reached the disk.
+3. **`rename`.** It atomically swaps which file the name points to: any reader sees the old file or the new one, never a mix.
+4. **`SyncDir` after the rename.** A rename is a change to the directory, not to the file. Until the directory is fsynced, a power loss can undo the rename.
+
+Key decisions:
+- Copy, then write. `Entries` holds the read lock only while copying. All disk I/O happens after the lock is released, so writers never wait for the disk.
+  - The copy is cheap: Go strings are immutable, so copying an entry copies two string headers (pointer and length), not the bytes.
+  - This is Go's stand-in for Redis's `fork()`, where the OS shares memory pages copy-on-write between the parent and a child that writes the snapshot.
+- `Entries` replaced `Each`. `Each` ran a callback while holding the lock, which is how the old snapshot ended up doing disk writes under the lock. Returning a copy makes that mistake impossible.
+- Shutdown works like Go's `http.Server.Shutdown`:
+  - The server tracks its listeners and connections.
+  - Closing a connection makes its blocked `Read` fail, so its goroutine exits after finishing the current command.
+  - `Shutdown` waits for all of them with a `sync.WaitGroup`. After it returns no write can land, so the snapshot cannot miss an acknowledged write.
+  - This costs nothing per command. The alternative, a lock checked on every command, would add contention on every request.
+- A connection accepted just as shutdown begins is closed immediately. The `closing` flag is checked under the same mutex that Shutdown uses.
+- Only `-dir`, `-port` and `-capacity` were added now. The AOF flags come in 3.2 and 3.3, when they do something; a flag that is accepted but ignored would mislead.
+- `SyncDir` on this Mac: Go's `File.Sync` issues `F_FULLFSYNC`, and APFS accepts it on a directory (checked with a small program). The fallback to plain `fsync` is kept for other filesystems.
+
+Verified:
+- `go vet`, `gofmt` and `go test -race -count=3 ./...` are clean.
+- `persist` tests:
+  - A write that fails halfway and a failed rename (target is a non-empty directory) both leave the old file untouched and no temp file behind.
+  - Temp-file cleanup removes only matching files.
+- Server tests:
+  - `SET` completes while a snapshot is stuck writing (a writer that blocks until released).
+  - `SAVE` round trip, arity error, and errors when unconfigured or when the directory is missing.
+  - `Shutdown` returns with an idle client connected, closes it, and the snapshot contains the acknowledged write.
+- Mutation checks:
+  - Writing straight to the target file fails the write-failure test.
+  - Not closing client connections makes `Shutdown` hang, and the test reports it.
+- Manual run with `-dir <tmp> -port 0`: a planted `dump.txt.999.tmp` was removed at startup, the real port was printed, `SAVE` and Ctrl+C both produced a correct dump.
+
+Check questions:
+1. Why does the temp file have to be in the same directory as the target?
+2. Why fsync the directory after the rename, when the file was already fsynced?
+3. How does closing a connection let `Shutdown` know that no more writes can arrive?
