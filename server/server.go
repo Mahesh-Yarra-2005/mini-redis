@@ -69,7 +69,8 @@ func (s *Server) SaveSnapshot(filename string) error {
 
 // Execute only knows about Redis logic.
 // Its job: take a command's args -> return a reply.
-// Ideally command dispatcher is preferred, but here we have only 4 commands, so swith case is fine.
+// Ideally command dispatcher is preferred, but here we have only 9 commands, so swith case is fine.
+// Bigger commands live in their own funcs (ttl.go); switch only dispatches.
 func (s *Server) Execute(args []string) resp.Reply {
 	if len(args) == 0 {
 		return resp.Error("ERR empty command")
@@ -86,11 +87,7 @@ func (s *Server) Execute(args []string) resp.Reply {
 		return wrongArgs(args[0])
 
 	case "SET":
-		if len(args) != 3 {
-			return wrongArgs(args[0])
-		}
-		s.cache.Set(args[1], args[2])
-		return resp.SimpleString("OK")
+		return s.set(args)
 
 	case "GET":
 		if len(args) != 2 {
@@ -112,6 +109,21 @@ func (s *Server) Execute(args []string) resp.Reply {
 			}
 		}
 		return resp.Integer(deleted)
+
+	case "EXPIRE":
+		return s.expire(args, 1000)
+	case "PEXPIRE":
+		return s.expire(args, 1)
+	case "TTL":
+		return s.ttl(args, false)
+	case "PTTL":
+		return s.ttl(args, true)
+
+	case "PERSIST":
+		if len(args) != 2 {
+			return wrongArgs(args[0])
+		}
+		return boolReply(s.cache.Persist(args[1]))
 
 	default:
 		return resp.Error(fmt.Sprintf("ERR unknown command '%s'", args[0]))

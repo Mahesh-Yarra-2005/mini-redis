@@ -271,3 +271,8 @@ func (c *LRUCache) Each(fn func(key, value string)) {
 		fn(curr.key, curr.value)
 	}
 }
+
+// Now is the cache's clock; server uses it so TTLs share one time source.
+func (c *LRUCache) Now() time.Time {
+	return c.now()
+}
