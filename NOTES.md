@@ -266,3 +266,36 @@ Check questions:
 1. Why does `SET k v EX 10` store an absolute time instead of "10 seconds"?
 2. Where can the expiry calculation overflow, and what happens in real Redis when it does?
 3. Why does `TTL` need to clamp a negative remainder to 0?
+
+## 2.3 Active expiry
+
+Built:
+- `cache/expiry.go`: `DeleteExpired(sample) (deleted, sampled)` runs one round; `expireCycle` runs one tick (rounds of 20 while more than 25% were dead, at most 16 rounds); `RunExpiry(ctx, interval)` ticks until the context is cancelled.
+- The 2.1 `expires` map was replaced by an `expiring` slice plus a `cursor`. Each node stores its slot in `expIdx`.
+- `main.go`: `signal.NotifyContext` gives one context that is cancelled on Ctrl+C, SIGTERM or SIGHUP. The sweeper runs every 100 ms and stops on that same cancel; the main goroutine then saves the snapshot.
+- `cache/expiry_test.go`: sweep correctness and coverage, the 25% rule, and that `RunExpiry` exits after cancel. The concurrency test now runs the sweeper alongside 50 client goroutines.
+
+What went wrong first, and why it matters:
+- The first version followed the plan: sample 20 keys by ranging over a Go map, since Go starts map iteration at a random point.
+- A measurement with 1,000 dead keys among 2,000 TTL keys showed the sweeper left 53 to 70% of the dead keys after 10 ticks (one second) and needed 270 to 530 ticks to clear them. The ideal is about 7.
+- Cause: Go randomizes only where iteration starts, not the order after that. Repeated samples kept hitting regions the sweeper had already cleaned, saw mostly live keys, and the 25% rule ended each tick early. The rule assumes each sample is a fair, uniformly random sample. Biased samples break it.
+- Redis hit a similar limit. Older versions sampled random keys; Redis 6 and later scan the expiry table with a saved cursor instead, so each tick continues where the last stopped.
+- Fix: a cursor scan over a slice. Result: 7 ticks, every time. A test now enforces that one pass over n TTL keys takes at most n/20 rounds.
+
+Key decisions:
+- Slice with swap-delete: removing element i moves the last element into slot i and pops the end, O(1). The moved node's `expIdx` is updated. The vacated last slot is set to nil so the garbage collector can free the removed node.
+- After a deletion the cursor does not advance, because the slot now holds the element that used to be last, which has not been checked yet. The mutation check confirms this matters: advancing anyway skips elements and one pass took 209 rounds instead of at most 100.
+- Memory: `expIdx` grew the node from 56 to 64 bytes, which is still Go's 64-byte size class, so keys cost nothing more. The slice uses 8 bytes per TTL key, far less than a map entry.
+- `expIdx` is only meaningful when `expireAt != 0`, so no sentinel value such as -1 is needed.
+- The lock is taken once per round, not once per tick, so clients can run between rounds. The clock is read once per round, not once per key.
+- `signal.NotifyContext` replaces the signal channel. One cancellation reaches every goroutine that watches the context, and stopping more background work later only needs another `ctx` parameter.
+
+Verified:
+- `go vet`, `gofmt` and `go test -race -count=3 ./...` are clean.
+- Manual run: `SET short v PX 300`, then `TTL short` is 0 (300 ms rounds down) and -2 after 500 ms; Ctrl+C exits cleanly and the snapshot holds only the live key.
+- Mutation check: advancing the cursor after a deletion fails the coverage test (209 rounds instead of at most 100).
+
+Check questions:
+1. Why did random-start map iteration make the 25% rule stop too early?
+2. Why must the cursor stay in place after a deletion?
+3. Why does `RunExpiry` take a context instead of running forever?

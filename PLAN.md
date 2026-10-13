@@ -23,8 +23,8 @@ These are the choices that shape every increment. Each one is explained in the l
 - **Near-zero cost without a TTL.** An expiry of 0 means "never". The clock is only read when an entry actually has an expiry. Measured in 2.1: `Get` is unchanged (+0.4 ns); `Set` is about 4.6% slower, because the node grew from 48 to 56 bytes and Go's allocator rounds that up to 64.
 - **Injected clock.** The cache reads time through a function it is given (`cache.WithClock`). Tests pass a fake clock and move it forward instantly, so no test sleeps and no test is flaky.
 - **Two ways to expire, as in Redis.** Lazy: every access checks the expiry and treats a dead key as missing. Active: a background sweeper removes dead keys nobody reads, which would otherwise hold memory forever.
-- **Sampling, not a heap, for the sweeper.** Redis samples 20 keys with a TTL, deletes the dead ones, and repeats while more than 25% were dead. A min-heap ordered by expiry time would be exact, but every TTL change would cost O(log n) plus heap bookkeeping, and stale heap entries would need cleanup. Sampling is O(1) per key and bounds the CPU spent per tick; the price is that a dead key can linger briefly, which lazy expiry hides. This is the main design choice to question in the learn session.
-- **Secondary index.** Sampling needs random access to keys that have a TTL, so the cache keeps a second map, `expires`, holding only those keys. Every path that sets, clears, deletes or evicts a key must keep both maps consistent. Redis keeps the same `expires` dictionary.
+- **Cursor scan, not a heap, for the sweeper.** Each tick checks keys with a TTL in rounds of 20, deletes the dead ones, and runs another round while more than 25% of the last round was dead. Keys are scanned with a saved cursor, so each tick continues where the previous one stopped and every key is checked once per pass; this is what Redis 6+ does. A min-heap ordered by expiry time would be exact, but every TTL change would cost O(log n) plus heap bookkeeping. The cursor scan costs O(1) per key and bounds the CPU spent per tick; the price is that a dead key can linger briefly, which lazy expiry hides. (The first version sampled from a Go map, as older Redis sampled randomly. Measurement showed Go's map order is far from random, so the sweeper stalled; see `NOTES.md`, 2.3.)
+- **Secondary index.** The sweeper needs to walk only the keys that have a TTL, so the cache keeps them in a second structure, the `expiring` slice. Each node remembers its slot, so removal is O(1): the last element fills the gap. Every path that sets, clears, deletes or evicts a key must keep the slice consistent. Redis keeps the same idea as its `expires` dictionary.
 - **Recency.** Commands that change a key (`SET`, `EXPIRE`, `PERSIST`) count as a use and refresh its LRU position. `TTL` and `PTTL` only look, as in Redis.
 
 ## 2.1 Expiry in the cache, lazy deletion
@@ -32,7 +32,7 @@ These are the choices that shape every increment. Each one is explained in the l
 Learn: why TTLs exist (sessions, rate limits, cache freshness); absolute vs relative time; Unix time and milliseconds; wall clock vs monotonic clock; dependency injection of a clock; functional options in Go.
 
 Design:
-- `Node` gains `expireAt int64` (Unix ms, 0 = never). The cache gains `now func() time.Time` and the `expires` map.
+- `Node` gains `expireAt int64` (Unix ms, 0 = never). The cache gains `now func() time.Time` and an index of keys that have a TTL (a map in 2.1, replaced by a slice in 2.3).
 - `NewLRUCache(capacity, opts...)`, with option `WithClock(func() time.Time)`. Existing callers compile unchanged.
 - New methods: `SetWithExpiry(key, value, at time.Time)`, `Expire(key, at) bool`, `Persist(key) bool`, `ExpireTime(key) (time.Time, bool)` (zero time means no expiry; does not refresh recency).
 - `Set` clears an existing expiry. `Get`, `Del` and the new methods remove a dead key first and then behave as if it were missing. `Del` of a dead key returns false.
@@ -41,7 +41,7 @@ Tradeoffs: 8 more bytes per entry; one extra map update for keys with a TTL. Dea
 
 Done:
 - Fake-clock tests: a key is readable at its expiry time and gone 1 ms later (Redis treats a key as dead only once the clock passes its expiry); setting a key with an expiry already in the past stores nothing and evicts nothing; `Set` clears a TTL; `Expire` and `Persist` return values; `ExpireTime` does not change LRU order; a dead key does not count as present for `Del`.
-- `expires` stays consistent: after random operations, every key in `expires` exists in `data` with a non-zero expiry, and vice versa (checked by a test-only helper or by the concurrency test).
+- The TTL index stays consistent: after random operations, every key in it exists in `data` with a non-zero expiry, and vice versa (checked by a test-only helper or by the concurrency test).
 - `go test -race ./...` clean.
 
 ## 2.2 TTL commands
@@ -64,17 +64,19 @@ Done:
 
 ## 2.3 Active expiry
 
-Learn: why lazy expiry alone leaks memory; Redis's sampling algorithm and why it is probabilistic; Go's randomized map iteration; `time.Ticker`; goroutine lifecycle and leaks; `context.Context` for cancellation.
+Learn: why lazy expiry alone leaks memory; Redis's active expiry algorithm and the 25% rule; why random sampling needs truly random samples; cursor-based incremental scans; swap-delete for O(1) removal from a slice; `time.Ticker`; goroutine lifecycle and leaks; `context.Context` and `signal.NotifyContext` for cancellation.
 
 Design:
-- `cache.DeleteExpired(sample int) int`: one round. It looks at up to `sample` keys from `expires` and deletes the dead ones, returning how many it deleted. It takes the lock once per round.
-- `cache.RunExpiry(ctx, interval)`: every `interval` (100 ms, i.e. 10 times a second, as in Redis), run rounds of 20 while more than 25% of the sample was dead, up to a fixed limit of rounds per tick so one tick cannot hold the lock for long. Returns when `ctx` is cancelled.
-- `main.go` creates a context cancelled on shutdown and starts the sweeper before accepting clients.
+- The TTL index becomes `expiring []*Node` plus a `cursor`; each node stores its slot in `expIdx`.
+- `cache.DeleteExpired(sample int) (deleted, sampled int)`: one round. It checks up to `sample` keys starting at the cursor, deletes the dead ones and advances the cursor, wrapping at the end. It takes the lock once per round.
+- `cache.RunExpiry(ctx, interval)`: every `interval` (100 ms, i.e. 10 times a second, as in Redis), run rounds of 20 while more than 25% of the round was dead, up to 16 rounds per tick so one tick cannot hold the lock for long. Returns when `ctx` is cancelled.
+- `main.go` uses `signal.NotifyContext`, so one context is cancelled on shutdown; the sweeper and the main goroutine both wait on it.
 
-Tradeoffs: Go's map iteration starts at a random point but is not a uniform random sample. It is close enough for a heuristic and costs nothing. The lock is held during each round, briefly blocking clients; the round size and round limit bound that pause.
+Tradeoffs: the lock is held during each round, briefly blocking clients; the round size and round limit bound that pause. A dead key can stay in memory for up to one full pass of the scan.
 
 Done:
-- Fake-clock test: 1,000 keys with a TTL plus 1,000 without; after the clock passes the expiry, repeated `DeleteExpired` calls remove all dead keys and none of the live ones.
+- Fake-clock test: 1,000 dead keys, 1,000 keys without a TTL and 1,000 live keys with a TTL; repeated `DeleteExpired(20)` calls remove all dead keys and none of the live ones, within one pass (at most 100 rounds for 2,000 TTL keys).
+- Test of the 25% rule: one tick deletes nothing when nothing is dead, and exactly 16 x 20 when everything is dead.
 - Test that `RunExpiry` returns promptly after its context is cancelled (no leaked goroutine).
 - `go test -race ./...` clean, including the sweeper running alongside the concurrency test.
 
