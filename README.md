@@ -9,7 +9,7 @@ send commands in RESP (Redis's own wire protocol), and it talks back — same id
 thing, just built from first principles instead of using a library.
 
 It supports `PING`, `SET`, `GET`, `DEL`, and key expiry: `SET ... EX/PX/EXAT/PXAT`, `EXPIRE`,
-`PEXPIRE`, `TTL`, `PTTL` and `PERSIST`. Multiple clients can connect and use it at the same
+`PEXPIRE`, `TTL`, `PTTL` and `PERSIST`, plus `SAVE` and `BGREWRITEAOF` for persistence. Multiple clients can connect and use it at the same
 time. Under the hood, it's a real LRU cache (not just a plain map), so old keys
 get evicted once it's full — and if the server restarts, it remembers what was in the cache
 before it shut down.
@@ -57,7 +57,8 @@ accepting clients again.
 - Key expiry — keys can be given a time to live; expired keys are removed when accessed and
   by a background sweeper, and TTLs survive a restart
 - Graceful shutdown — catches Ctrl+C / SIGTERM / SIGHUP, saves a snapshot before exiting
-- Persistence — cache state survives a restart (snapshot on shutdown, replay on startup)
+- Persistence — every write is logged before it is acknowledged, so state survives a crash,
+  not just a clean restart; the log can be compacted with `BGREWRITEAOF`
 - Clean package structure — cache logic (`cache`) and command handling (`server`) live in
   separate Go packages; `main.go` only wires them together
 - Unit, concurrency and end-to-end tests, run with the race detector (`go test -race ./...`),
@@ -159,7 +160,7 @@ safe. The tradeoff: it's one lock for the whole cache, not per-key, so two clien
 completely unrelated keys still briefly block each other. Splitting the keyspace into
 independently locked shards would be the natural next step for heavier concurrent load.
 
-**Persistence — why snapshot, and why not just AOF.**
+**Persistence — snapshot, append-only log, and compaction.**
 There were two real options here: log every write forever (AOF), or periodically save just
 the final state of the cache (snapshot).
 
@@ -168,20 +169,30 @@ then `SET a 2`, then `SET a 3` — 500 times — a full replay redoes all 500 op
 land on the same single value. All that actually matters on restart is the *final* state of
 the cache, not the history of how it got there.
 
-So: snapshotting only the final state avoids that overhead. This works cleanly for a
-*graceful* shutdown, since we know exactly when it's about to happen. But it doesn't help
-against an unexpected crash — anything since the last snapshot is lost.
+A snapshot alone, though, only helps for a *graceful* shutdown, since we know exactly when
+it's about to happen. Against an unexpected crash, anything since the last snapshot is lost.
 
-Real Redis solves this with a hybrid: periodic snapshots (RDB) plus a log of every write
-since the last one (AOF) — giving near-zero data loss either way. Right now, this project
-only implements the snapshot half, taken on graceful shutdown (`Ctrl+C` / `SIGTERM` /
-`SIGHUP`). The AOF half — logging writes between snapshots to also survive a hard crash —
-is a planned next step.
+So the project now does what Redis does and combines the two ideas:
+- Every change is appended to the log before the client is told it succeeded, so a crash
+  loses no acknowledged write. Each log record states a key's complete new state
+  (`SET key value [PXAT expiry]` or `DEL key`), so replaying it after any amount of downtime
+  gives the right result.
+- `BGREWRITEAOF` compacts the log back down to one record per live key — the snapshot idea
+  applied to the log. The 500 overwrites above become a single `SET`. The new log is written
+  to a temporary file, fsynced and renamed over the old one, so a crash during compaction
+  leaves either the old log or the new one, never a broken mix. In this project the rewrite
+  briefly pauses all clients; Redis 7 avoids that pause with a multi-part log, which is on the
+  stretch list.
+- With `-appendonly=false`, the original snapshot-on-shutdown mode remains, now written
+  atomically too.
+
+A crash test kills the real server with `kill -9` 60 times while clients are writing (and
+sometimes while the log is being compacted) and checks that every acknowledged write survived.
 
 **Ephemeral storage on the current cloud deployment.**
 Persistence is fully implemented and verified locally — restart the server, your data comes
 back. On the current hosting (Railway), the container's filesystem doesn't survive a
-redeploy, so `dump.txt` resets each time new code ships. Attaching a persistent volume (or
+redeploy, so the data files reset each time new code ships. Attaching a persistent volume (or
 moving to a VM-based host) would close this gap for a production deployment.
 
 **Key expiry — lazy plus active, as in Redis.**
@@ -205,8 +216,6 @@ Keys without a TTL pay almost nothing: the clock is only read for keys that have
 
 Things I know are missing, in rough order of priority:
 
-- **AOF alongside snapshotting** — log writes between snapshots so a hard crash loses
-  almost nothing, not just everything since the last graceful shutdown
 - **Sharded locking** — split the keyspace across multiple locks instead of one global
   mutex, so unrelated keys stop blocking each other
 - **Persistent storage on deploy** — attach a volume (or move to a VM) so data survives

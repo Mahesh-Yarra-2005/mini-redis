@@ -680,3 +680,92 @@ Check questions:
 1. Why can this test not tell `always` and `no` apart?
 2. Why may more writes be present after a crash than were acknowledged, but never fewer?
 3. What would a gap in a client's keys (write 500 present, write 499 missing) reveal about the server?
+
+## 3.5 AOF rewrite (compaction)
+
+Built:
+- `persist.AOF.Rewrite(path, write)`: writes the new log to a temp file, fsyncs it, opens it for appending, renames it over the log, switches appends to it, then fsyncs the directory.
+- `cache.Exclusive(fn)`: runs `fn` on a copy of the live entries while holding the cache's write lock, so no change can happen until `fn` returns. `Entries` and `Exclusive` share `entriesLocked`.
+- `server`:
+  - New `BGREWRITEAOF` command.
+  - `writeEntries` is shared by the snapshot and the rewrite, so both files have the same format and the same loader reads both.
+- The crash test now runs one `BGREWRITEAOF` per round at a random moment before the kill, and counts kills that landed mid-rewrite.
+
+The rewrite, step by step, and what a crash at each point leaves behind:
+
+| Step | If the process dies here |
+|------|--------------------------|
+| 1. Write all live keys to `appendonly.aof.<random>.tmp` | old log intact; the temp file is deleted at the next start |
+| 2. fsync the temp file | same |
+| 3. Open the temp file again, for appending | same |
+| 4. Rename the temp file over `appendonly.aof` | the name points to the old file or to the new one, never a mix |
+| 5. Switch appends to the new file handle | new log in place, complete |
+| 6. fsync the directory | the rename is now durable even against power loss |
+
+Key decisions:
+- Stop-the-world:
+  - All cache operations, reads included, wait while the new file is written and fsynced (about 9 ms on this Mac, mostly two `F_FULLFSYNC` calls).
+  - That is what makes it simple: the copied state and the switch of files happen with no change in between, so no write can land in the wrong file.
+  - Fine at a capacity of 100. For large caches, Redis 7's multi-part AOF avoids the pause; it stays a Phase 6 stretch.
+- The new file is opened for appending before the rename:
+  - A file handle refers to the file itself, not to its name. After the rename, that handle already points at the live log, under its new name.
+  - The order (open, rename, switch) means there is never a moment when the live name points at a file nobody can append to.
+- Records still in the in-memory buffer at the switch are dropped, not written to the old file:
+  - Their changes are already in the new file, because they were applied before the lock was taken.
+  - Their replies have not been sent, because a reply waits for a flush.
+  - After the rename, nobody will ever read the old file again.
+  - (The first version flushed them to the old file, "to keep it complete". That was useless, and a failed write there would have marked the new log broken.)
+- Failure before the rename (writing, fsync, rename): the temp file is deleted and the old log stays in use, untouched.
+- Failure after the rename (the directory fsync): the new log is already live, so the error makes the log sticky-broken, and the next write stops the server, like any failed fsync.
+- `BGREWRITEAOF` replies `+OK` when it is done. Real Redis replies immediately ("Background append only file rewriting started") because it rewrites in a child process; here the rewrite is synchronous, so `+OK` is honest.
+
+Mistakes caught while building:
+- The first compaction test reported "0 bytes before". Commands run directly through `Execute` don't flush the log (only the connection loop does), so the records were still in memory. The test now flushes first.
+- The concurrency test ran rewrites back to back: 1,344 rewrites in 12 seconds, each pausing the whole cache for about 9 ms. A 1 ms gap between rewrites keeps the interleaving (98 rewrites during 4,000 writes) in about a second.
+- A mutation check first seemed to survive. In fact the mutated code did not compile (an unused variable), and the check only looked for failing tests. Lesson: a surviving mutation must be confirmed to build before it counts as a test gap.
+- A manual check reported 0 benchmark keys after a restart. In fact `redis-benchmark` stores the value `VXK`, not `xxx`; the keys were all there.
+
+Verified:
+- `go vet`, `gofmt` and `go test -race ./...` are clean, with the crash test on.
+- `persist`:
+  - A rewrite replaces the content, and later appends land in the new file; no temp file is left.
+  - An injected failure while writing, after the fsync, or at the rename leaves the old log live and still receiving appends.
+- `server`:
+  - 500 overwrites of 10 keys, plus TTLs, a delete and a key already expired, compact from 19,275 to 330 bytes (58 times smaller) and replay to the same state. The expired key is not written.
+  - 8 writers mixing `SET`, `SET ... EX`, `DEL` and evictions, alongside 98 rewrites: the replay matches exactly.
+- Crash test: 60 kills, 28 of them mid-rewrite (a temp file was left behind), no acknowledged write lost.
+
+| Policy | Acknowledged | Present | Kills mid-rewrite |
+|--------|-------------|---------|-------------------|
+| `always` | 49,300 | 51,400 | 3 of 20 |
+| `everysec` | 1,262,400 | 1,262,800 | 11 of 20 |
+| `no` | 915,150 | 915,636 | 14 of 20 |
+
+- Mutation check: after the rename, keep appending to the old file handle. Both server rewrite tests fail, because the key written after the rewrite is gone on replay.
+- Manual run:
+  1. 20,000 `SET`s over 10 keys, then `BGREWRITEAOF`: the log went from 900,059 bytes to 509.
+  2. Write one more key, `kill -9`, restart.
+  3. The new key and the TTL key (60 to 59 seconds) were back.
+
+Check questions:
+1. Why is the new file opened before the rename instead of after it?
+2. Why is it safe to drop records that are still in the buffer during a rewrite?
+3. What makes the rewrite "stop-the-world", and what does Redis 7 do instead?
+
+## Phase 3 summary
+
+MiniRedis no longer loses acknowledged writes when it crashes:
+- Every change is logged as a whole-state record (`SET k v [PXAT]` or `DEL k`), produced inside the cache lock and written to the OS before the client's reply.
+- Startup replays the log, repairing a torn last record and refusing to start on damage earlier in the file.
+- fsync policies `always`, `everysec` and `no` trade speed for power-loss safety. Group commit makes `always` 24 times faster with many clients.
+- `BGREWRITEAOF` compacts the log atomically.
+- The snapshot is written atomically too, and the shutdown order guarantees nothing acknowledged is missed.
+
+Three kinds of evidence back it:
+- A replay-equivalence property test over random histories with downtime.
+- A torn-tail test at every byte offset.
+- A crash test that killed the real server 60 times, 28 of them mid-compaction, without losing an acknowledged write.
+
+What is not proven: behavior on real power loss, because a killed process still leaves its data in the OS page cache. That needs a simulated disk that drops unsynced bytes, listed for Phase 6.
+
+The design review before coding found three write-loss bugs in the first draft (see "Phase 3 design review"). All three were avoided by changing the design, not by patching it.
