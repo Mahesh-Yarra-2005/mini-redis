@@ -769,3 +769,58 @@ Three kinds of evidence back it:
 What is not proven: behavior on real power loss, because a killed process still leaves its data in the OS page cache. That needs a simulated disk that drops unsynced bytes, listed for Phase 6.
 
 The design review before coding found three write-loss bugs in the first draft (see "Phase 3 design review"). All three were avoided by changing the design, not by patching it.
+
+## 4.1 Sharded cache
+
+Built:
+- `cache/sharded.go`: `Sharded` holds N `*LRUCache` shards.
+  - Each key goes to shard `fnv1a(key) mod N`.
+  - Every per-key method (`Get`, `Set`, `SetWithExpiry`, `Del`, `Expire`, `Persist`, `ExpireTime`) forwards to the key's shard.
+  - `Entries` copies shard by shard.
+  - `Exclusive` locks every shard in index order, copies once, runs `fn`, unlocks in reverse.
+  - `SetLogger` installs the logger on every shard.
+  - `DeleteExpired` runs a round on every shard; `RunExpiry` runs one cycle per shard per tick.
+- `NewSharded(capacity, n, opts...)` splits the capacity exactly: shard i gets `capacity / n`, plus 1 for the first `capacity mod n` shards. With capacity below n, it uses `capacity` shards of one key each.
+- `cache/sharded_test.go`:
+  - FNV-1a test vectors and frozen routing.
+  - Capacity split, a differential test against the single cache, per-shard eviction, concurrent invariants with the sweeper running.
+  - `Exclusive` blocking and deadlock freedom, the logger on every shard.
+
+Key decisions:
+- FNV-1a, 64-bit, no seed:
+  - Simple (multiply and XOR per byte), fast, allocation-free when computed inline, and the same on every run and every machine.
+  - Determinism is required: Phase 3's replay assumes each key returns to the same shard with the same capacity. Go's `hash/maphash` uses a random seed per process, so it cannot be used here.
+  - Price: someone who knows the hash can craft many keys for one shard (hash flooding).
+- Exact capacity split, not "round up": with rounding up, 100 keys over 16 shards would allow 112. Now the total is exactly `capacity`, and shards differ by at most one key.
+- `Entries` locks one shard at a time. Each key is consistent, but the copy is not one global instant. Fine for `SAVE`, because multi-key commands were never atomic across keys.
+- `Exclusive` locks all shards in index order, which prevents deadlock:
+  - If one caller locked shard 3 then 5 while another locked 5 then 3, each could hold one lock and wait forever for the other's.
+  - With one fixed order, whoever gets shard 0 first gets all of them; the other waits at shard 0 holding nothing.
+- The logger is now called from several shards at the same time. The server's shared scratch buffer was only safe while there was a single lock holder, so 4.2 must fix it before the server switches to shards.
+
+The differential test:
+- One `LRUCache` and one 16-shard `Sharded`, same fake clock, capacity large enough that nothing is evicted.
+- 20,000 random operations (every write, `Get`, `ExpireTime`, sweeper rounds, clock jumps). Every return value must match, and so must the final state.
+- With eviction ruled out, sharding must be invisible; eviction is the one place where the two are allowed to differ, and it has its own test.
+
+Mistakes caught while building:
+- The first routing test computed its expected shard numbers with the function under test, so it could never fail. The golden values were then computed independently with Go's standard-library `hash/fnv` and frozen. One of my guessed placeholders (`user:42` in shard 3) turned out wrong: it is shard 2.
+- The first lock-order mutation used `time.Now().UnixNano() % 8` as a "random" offset. The clock on this Mac ticks in whole microseconds (multiples of 1000, which are multiples of 8), so the offset was always 0 and the order never changed. The mutation, not the test, was broken.
+- With a real random offset, the deadlock test caught it in only 1 of 3 runs: too few concurrent `Exclusive` calls to make an unlucky interleaving likely. Strengthened to 16 goroutines doing 50 calls each, mixed with writers: caught 5 of 5.
+
+Verified:
+- `go vet`, `gofmt` and `go test -race -count=2 ./cache` are clean.
+- Routing spread: 16,000 keys over 16 shards, every shard within 20% of 1,000.
+- Mutation checks:
+
+| Mutation | Caught by |
+|----------|-----------|
+| lock shards from a random starting index | deadlock test, 5 of 5 runs |
+| round shard capacity up | capacity-split test |
+| change FNV's starting constant | test vectors, frozen routing |
+| `Exclusive` locks only shard 0 | `Exclusive` blocking test |
+
+Check questions:
+1. Why can the shard hash not use a random seed in this project?
+2. How does locking shards in a fixed order make deadlock impossible?
+3. With 16 shards, why can the cache start evicting before it holds `capacity` keys?
