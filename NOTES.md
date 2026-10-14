@@ -824,3 +824,53 @@ Check questions:
 1. Why can the shard hash not use a random seed in this project?
 2. How does locking shards in a fixed order make deadlock impossible?
 3. With 16 shards, why can the cache start evicting before it holds `capacity` keys?
+
+## 4.2 Server on shards, persistence re-verified
+
+Built:
+- `server.Store`: an interface listing exactly the cache methods the server calls. Both `*cache.LRUCache` and `*cache.Sharded` satisfy it, and `server.New` takes a `Store`.
+- `persist.AOF.AppendWith(fn)`: runs `fn` under the log's lock to encode a record straight into the log's buffer.
+- `logChange` uses `AppendWith`. The shared `scratch` buffer is gone.
+- `cache.DefaultShards = 16`. `main.go` now builds `cache.NewSharded(capacity, DefaultShards)`.
+- Tests:
+  - The replay-equivalence property test runs on a single cache (capacity 4) and on a 4-shard cache (capacity 8, so 2 keys per shard), 200 seeds each.
+  - The rewrite race test runs on 1 and 8 shards.
+  - New `TestAOFConcurrentShardedReplay`: 16 writers on an 8-shard cache with capacity 40 and 120 keys (constant evictions), mixing `SET`, `SET ... PX`, `DEL`, `EXPIRE` (including 0 and negatives) and `PERSIST` while the clock moves. Then a replay that must match exactly.
+
+The bug the tests found first:
+- In 3.2 the server encoded records into one shared `scratch` buffer. That was safe because the logger only ran under the single cache lock, so only one goroutine could use the buffer at a time.
+- With shards, each shard has its own lock, so several loggers run at the same moment and write into the same buffer.
+- Before the fix, `go test -race` on the new tests reported 1,297 data races, all in `logChange`, and both tests failed: records came out corrupted.
+- Fix: encode into the log's own buffer under the log's own lock (`AppendWith`). One lock, no shared scratch space, and no extra copy, because the record is built directly where it will be written from.
+- This is the bug predicted in 4.1. Writing the tests before the fix proved it real instead of assumed.
+
+Why the log stays correct with shards (the argument the tests check):
+- A key always lives in one shard, and its records are produced under that shard's lock, in the order its changes were applied. So for any one key, the log holds its records in the right order.
+- Records for keys in different shards can interleave in any order. That is harmless, because every record states one key's complete state: the final state of a key depends only on that key's last record, not on other keys' records.
+- An eviction's `DEL` is logged under the same shard lock as the `SET` that caused it, so a replay never finds a shard fuller than the original did.
+- Replay relies on each key going back to the same shard with the same capacity, which is why the hash has no random seed and the shard count is a constant.
+- Mutation check: calling the logger in a new goroutine (after the shard lock is released) breaks per-key order, and the concurrent replay test fails.
+
+Key decisions:
+- An interface in the server package, not in the cache package. In Go, the code that uses a set of methods usually defines the interface ("accept interfaces"). The cache doesn't need to know about the server.
+- The interface costs an indirect call per operation. 4.3 measures whether that matters.
+- The shard count is a constant, not a flag. Changing it remaps keys, so an existing log could replay into differently sized shards and evict differently. Changing it safely means migrating: start with the old count, run `BGREWRITEAOF`, then start with the new count. That works because the rewritten log has at most `capacity` keys, and the total capacity is unchanged.
+
+Verified:
+- `go vet`, `gofmt` and `go test -race -count=1 ./...` are clean, crash test included (the binary now runs 16 shards).
+- Crash test with the sharded server, no acknowledged write lost:
+
+| Policy | Acknowledged | Present | Kills mid-rewrite |
+|--------|-------------|---------|-------------------|
+| `always` | 49,350 | 51,427 | 2 of 20 |
+| `everysec` | 1,633,750 | 1,634,172 | 1 of 20 |
+| `no` | 1,123,150 | 1,123,472 | 1 of 20 |
+
+- Two observations from that run, not yet explained:
+  - More writes were acknowledged under `everysec` and `no` than in 3.5 (1.26M and 0.92M then). It's a hint that sharding helps, but it's a single noisy run; 4.3 measures properly.
+  - Fewer kills landed mid-rewrite than in 3.5 (3, 11 and 14 of 20 then). The kill timing is random, so this may be chance. The cause has not been confirmed, and the crash test's mid-rewrite coverage should be rechecked over several runs in 4.3.
+
+Check questions:
+1. Why was the shared scratch buffer safe in 3.2 but a data race in 4.2?
+2. Why is it enough that each key's records are in order, when records of different keys interleave freely?
+3. How would you safely change the shard count of a server that already has a log?
