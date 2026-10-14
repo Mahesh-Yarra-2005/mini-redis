@@ -191,19 +191,21 @@ func TestCrashRecovery(t *testing.T) {
 					}()
 				}
 				killAfter := time.Duration(20+rng.IntN(180)) * time.Millisecond
-				rewriteAfter := time.Duration(rng.Int64N(int64(killAfter)))
-				// one compaction per round, at a random moment: some
+				// three compactions per round at random moments: some
 				// kills land mid-rewrite
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					time.Sleep(rewriteAfter)
-					if conn, err := net.Dial("tcp", p.addr); err == nil {
-						conn.Write(resp.AppendArray(nil, "BGREWRITEAOF"))
-						resp.NewReader(conn).ReadReply()
-						conn.Close()
-					}
-				}()
+				for range 3 {
+					rewriteAfter := time.Duration(rng.Int64N(int64(killAfter)))
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						time.Sleep(rewriteAfter)
+						if conn, err := net.Dial("tcp", p.addr); err == nil {
+							conn.Write(resp.AppendArray(nil, "BGREWRITEAOF"))
+							resp.NewReader(conn).ReadReply()
+							conn.Close()
+						}
+					}()
+				}
 				time.Sleep(killAfter)
 				p.cmd.Process.Kill() // SIGKILL: no shutdown code runs
 				p.cmd.Wait()
