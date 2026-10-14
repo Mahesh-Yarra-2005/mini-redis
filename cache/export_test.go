@@ -54,3 +54,41 @@ func (c *LRUCache) Len() int {
 func (c *LRUCache) ExpireCycle() int {
 	return c.expireCycle()
 }
+
+// FNV1a exposes the routing hash for test vectors.
+var FNV1a = fnv1a
+
+// ShardOf reports which shard owns key.
+func (s *Sharded) ShardOf(key string) int {
+	return int(fnv1a(key) % uint64(len(s.shards)))
+}
+
+// NumShards and ShardCapacities expose the layout.
+func (s *Sharded) NumShards() int { return len(s.shards) }
+
+func (s *Sharded) ShardCapacities() []int {
+	out := make([]int, len(s.shards))
+	for i, sh := range s.shards {
+		out[i] = sh.capacity
+	}
+	return out
+}
+
+// CheckInvariants checks every shard.
+func (s *Sharded) CheckInvariants() error {
+	for i, sh := range s.shards {
+		if err := sh.CheckInvariants(); err != nil {
+			return fmt.Errorf("shard %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// Len sums entries over shards, dead ones included.
+func (s *Sharded) Len() int {
+	n := 0
+	for _, sh := range s.shards {
+		n += sh.Len()
+	}
+	return n
+}
