@@ -12,7 +12,7 @@ This is Mahesh's learning project: a Redis-like server in Go, built to learn sys
 ## Current status (update this when it changes)
 
 - Phases 1 to 4 are done. Phase 4 = 16-shard cache, persistence re-verified on shards, benchmarks and a mutex profile.
-- Branch `4.3-measure` is pushed but **not merged** into `main` yet. Ask Mahesh before merging.
+- Everything through 4.3 is merged into `main` and pushed.
 - Next: write the Phase 5 plan (observability and shipping: `INFO`/`STATS` counters, Dockerfile, GitHub Actions CI, deploy with persistent storage) into `PLAN.md`, archive the Phase 4 plan to `plans/phase-4.md`, and wait for approval before coding.
 - Known bottleneck, left on purpose: the AOF's single lock limits writes (see `NOTES.md` 4.3).
 
