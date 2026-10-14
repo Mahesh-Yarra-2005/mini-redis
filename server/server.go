@@ -9,22 +9,38 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"mini-redis/cache"
 	"mini-redis/persist"
 	"mini-redis/resp"
 )
 
+// Store is what the server needs from a cache: single or sharded.
+type Store interface {
+	Get(key string) (string, bool)
+	Set(key, value string)
+	SetWithExpiry(key, value string, at time.Time)
+	Del(key string) bool
+	Expire(key string, at time.Time) bool
+	Persist(key string) bool
+	ExpireTime(key string) (time.Time, bool)
+	Entries() []cache.Entry
+	Exclusive(fn func([]cache.Entry) error) error
+	SetLogger(fn func(cache.Change))
+	DeleteExpired(sample int) (deleted, sampled int)
+	Now() time.Time
+}
+
 // Server holds state shared by all clients.
 // Cache passed in, not global: tests make their own.
 type Server struct {
-	cache        *cache.LRUCache
+	cache        Store
 	snapshotFile string // "" = SAVE disabled
 
 	aof     *persist.AOF // nil = no append-only log
 	aofPath string
 	fsync   Fsync
-	scratch []byte // record encoding; used under cache lock
 	// log can't be written: memory and disk would diverge, so stop
 	fatal func(error)
 
@@ -44,7 +60,7 @@ func WithSnapshotFile(path string) Option {
 	return func(s *Server) { s.snapshotFile = path }
 }
 
-func New(c *cache.LRUCache, opts ...Option) *Server {
+func New(c Store, opts ...Option) *Server {
 	s := &Server{
 		cache:     c,
 		listeners: make(map[net.Listener]struct{}),

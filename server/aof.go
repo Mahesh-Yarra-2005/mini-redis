@@ -113,18 +113,20 @@ func (s *Server) replayAOF(path string) error {
 }
 
 // logChange encodes one change as a whole-state record.
-// Runs under the cache lock: scratch needs no lock of its own.
+// Shards call it in parallel: encode into the log's own buffer under
+// the log's lock, never into shared scratch space.
 func (s *Server) logChange(ch cache.Change) {
-	switch {
-	case ch.Deleted:
-		s.scratch = resp.AppendArray(s.scratch[:0], "DEL", ch.Key)
-	case ch.ExpireAt.IsZero():
-		s.scratch = resp.AppendArray(s.scratch[:0], "SET", ch.Key, ch.Value)
-	default:
-		ms := strconv.FormatInt(ch.ExpireAt.UnixMilli(), 10)
-		s.scratch = resp.AppendArray(s.scratch[:0], "SET", ch.Key, ch.Value, "PXAT", ms)
-	}
-	s.aof.Append(s.scratch)
+	s.aof.AppendWith(func(b []byte) []byte {
+		switch {
+		case ch.Deleted:
+			return resp.AppendArray(b, "DEL", ch.Key)
+		case ch.ExpireAt.IsZero():
+			return resp.AppendArray(b, "SET", ch.Key, ch.Value)
+		default:
+			ms := strconv.FormatInt(ch.ExpireAt.UnixMilli(), 10)
+			return resp.AppendArray(b, "SET", ch.Key, ch.Value, "PXAT", ms)
+		}
+	})
 }
 
 // logBeforeReply puts logged records in the OS before any reply

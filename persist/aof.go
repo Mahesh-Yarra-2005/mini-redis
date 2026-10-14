@@ -68,6 +68,14 @@ func (a *AOF) Append(p []byte) {
 	a.mu.Unlock()
 }
 
+// AppendWith lets fn encode a record straight into the buffer, under
+// the log's lock: safe for concurrent callers, no copy, no scratch.
+func (a *AOF) AppendWith(fn func([]byte) []byte) {
+	a.mu.Lock()
+	a.buf = fn(a.buf)
+	a.mu.Unlock()
+}
+
 // End is the log size counting unflushed bytes.
 func (a *AOF) End() int64 {
 	a.mu.Lock()

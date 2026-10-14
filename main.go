@@ -41,7 +41,7 @@ func main() {
 	defer stop()
 
 	snapshotFile := filepath.Join(*dir, snapshotName)
-	cacheObj := cache.NewLRUCache(*capacity)
+	cacheObj := cache.NewSharded(*capacity, cache.DefaultShards)
 	srv := server.New(cacheObj, server.WithSnapshotFile(snapshotFile), server.WithFsync(fsync))
 
 	// half-written temp files from a crash mid-save

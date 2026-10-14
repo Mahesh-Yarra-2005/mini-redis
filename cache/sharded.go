@@ -6,6 +6,10 @@ import (
 	"time"
 )
 
+// DefaultShards is the server's shard count. A constant on purpose:
+// changing it remaps keys, so existing logs could replay differently.
+const DefaultShards = 16
+
 // Sharded splits keys across independent LRU shards, each with its
 // own lock: operations on different shards never wait for each other.
 type Sharded struct {
