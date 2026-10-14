@@ -1,0 +1,32 @@
+# Phase 4 benchmarks, Apple M1, AC power
+
+## In-memory cache (go test -bench Sharded -cpu 1,8 -count 6)
+               │       1       │                  4                   │                 16                  │                 64                  │
+               │    sec/op     │    sec/op      vs base               │    sec/op     vs base               │    sec/op     vs base               │
+ShardedGet        57.37n ±  1%    56.07n ±  0%   -2.27% (p=0.002 n=6)   55.16n ±  1%   -3.85% (p=0.002 n=6)   59.70n ± 53%        ~ (p=0.937 n=6)
+ShardedGet-8     291.05n ± 14%   141.45n ± 19%  -51.40% (p=0.002 n=6)   70.41n ± 19%  -75.81% (p=0.002 n=6)   56.83n ± 21%  -80.48% (p=0.002 n=6)
+ShardedMixed      58.04n ±  4%    57.32n ±  1%   -1.25% (p=0.015 n=6)   55.79n ±  1%   -3.88% (p=0.002 n=6)   57.10n ±  1%   -1.61% (p=0.002 n=6)
+ShardedMixed-8   272.00n ± 27%   126.55n ± 13%  -53.47% (p=0.002 n=6)   72.77n ± 28%  -73.25% (p=0.002 n=6)   47.49n ± 19%  -82.54% (p=0.002 n=6)
+geomean           127.4n          87.09n        -31.65%                 63.01n        -50.55%                 55.08n        -56.77%
+
+## End to end: redis-benchmark -n 300000 -c 50 -r 100000, capacity 100000
+mr-phase3  -appendonly=false      -P 1  SET: 79260.23 requests per second, p50=0.327 msec
+mr-phase3  -appendonly=false      -P 1  GET: 79957.35 requests per second, p50=0.327 msec
+mr-phase3  -appendonly=false      -P 16 SET: 791556.69 requests per second, p50=0.599 msec
+mr-phase3  -appendonly=false      -P 16 GET: 810810.81 requests per second, p50=0.607 msec
+mr-phase3  -appendfsync=everysec  -P 1  SET: 65245.76 requests per second, p50=0.759 msec
+mr-phase3  -appendfsync=everysec  -P 1  GET: 79051.38 requests per second, p50=0.335 msec
+mr-phase3  -appendfsync=everysec  -P 16 SET: 520833.34 requests per second, p50=1.135 msec
+mr-phase3  -appendfsync=everysec  -P 16 GET: 845070.44 requests per second, p50=0.527 msec
+mr-phase4  -appendonly=false      -P 1  SET: 80993.52 requests per second, p50=0.327 msec
+mr-phase4  -appendonly=false      -P 1  GET: 82804.30 requests per second, p50=0.319 msec
+mr-phase4  -appendonly=false      -P 16 SET: 952380.94 requests per second, p50=0.447 msec
+mr-phase4  -appendonly=false      -P 16 GET: 909090.88 requests per second, p50=0.455 msec
+mr-phase4  -appendfsync=everysec  -P 1  SET: 65019.51 requests per second, p50=0.455 msec
+mr-phase4  -appendfsync=everysec  -P 1  GET: 80949.81 requests per second, p50=0.327 msec
+mr-phase4  -appendfsync=everysec  -P 16 SET: 535714.31 requests per second, p50=1.391 msec
+mr-phase4  -appendfsync=everysec  -P 16 GET: 946372.25 requests per second, p50=0.447 msec
+
+## Server benchmark, 8 parallel clients, pipelined SETs (go test -bench ServerPipelinedSet -cpu 8)
+aof=false then aof=true:  3399580	      1090 ns/op
+aof=false then aof=true:  2128488	      1668 ns/op

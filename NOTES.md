@@ -2,6 +2,58 @@
 
 Shared log between the build and learn sessions. One entry per increment: what was built, why, and the key decisions to understand.
 
+## Decision index
+
+Every design decision so far, in one place, in plain words. Each row says what was chosen, why, and what was rejected. The increment number points to the full explanation further down.
+
+### Protocol and server
+
+| Decision | Why | Rejected | Where |
+|----------|-----|----------|-------|
+| Speak RESP, Redis's wire protocol | Real tools (`redis-cli`, `redis-benchmark`) work, and values can hold any bytes | The old space-separated text: a value with a space broke it | 1.4 |
+| Read with length prefixes (`$5` then 5 bytes) | TCP delivers a stream, not messages; the length says where a value ends | One `Read` per command: breaks when TCP splits or joins messages | 1.4 |
+| Still accept plain text lines | `nc` keeps working for quick manual tests | RESP only | 1.4 |
+| Reply after each batch, not each command | 100 pipelined commands cost 1 network write instead of 100 | Flushing after every reply (measured 2.25x slower) | 1.5, 1.6 |
+| `Execute` returns a typed reply | Command logic decides *what* to answer, `resp` decides *how* to encode it | Building reply strings inside each command | 1.5 |
+| Cache passed into the server, not a global | Each test builds its own cache | A global variable shared by every test | 1.3 |
+
+### Key expiry
+
+| Decision | Why | Rejected | Where |
+|----------|-----|----------|-------|
+| Store the moment a key dies, not "seconds left" | Saving and reloading cannot extend a key's life | Relative time | 2.1 |
+| Delete dead keys when touched (lazy) | Clients never see a dead key; costs nothing for untouched keys | Checking every key on a timer only | 2.1 |
+| Also sweep in the background (active) | Dead keys nobody reads would otherwise hold memory forever | Lazy only | 2.3 |
+| Sweep with a saved cursor over a list | Every key is checked once per pass; measured 7 ticks to clear the test load | Sampling random keys from a Go map: Go's map order is not really random, the sweeper stalled for up to 53 s | 2.3 |
+| Inject the clock | Tests jump time instantly, never sleep, never flake | Real time plus `sleep` in tests | 2.1 |
+| Reject expiry numbers that overflow | A silent `OK` for a key that is gone at once is a bug | Copying real Redis, which accepts it | 2.2 |
+
+### Durability
+
+| Decision | Why | Rejected | Where |
+|----------|-----|----------|-------|
+| Write snapshots to a temp file, fsync, rename | A crash leaves the old file or the new one, never half of each | Overwriting `dump.txt` in place | 3.1 |
+| Copy entries, then write without the lock | Clients never wait for the disk | Writing the file while holding the lock | 3.1 |
+| Log every change before replying (AOF) | A server crash loses no acknowledged write | Snapshot only: a crash lost everything since the last clean exit | 3.2 |
+| Log only `SET k v [PXAT]` and `DEL k` | Each record states a key's full state, so replay after downtime is right | Logging commands as sent: `PERSIST` after downtime lost the key | 3.2 |
+| Produce records inside the cache lock | Log order is the same as the order changes happened | Logging after the lock: records of one key could swap | 3.2 |
+| Cut off a broken last record, refuse a broken middle | Only the end can be damaged by a crash during an append | Accepting any damage, or refusing any damage | 3.2 |
+| Three fsync policies, `everysec` by default | Choose safety vs speed; `everysec` is nearly as fast as no fsync | One fixed policy | 3.3 |
+| Group commit | Clients waiting at the same time share one fsync (24x faster with 50 clients) | One fsync per write: 261 writes per second | 3.3 |
+| Never retry a failed fsync; stop the server | A retry can falsely succeed after the data was dropped | Retrying | 3.3 |
+| Compact the log while pausing all clients | Simple and correct at this size (about 9 ms) | Redis 7's multi-file log without a pause: correct but far more complex | 3.5 |
+
+### Concurrency
+
+| Decision | Why | Rejected | Where |
+|----------|-----|----------|-------|
+| 16 shards, each with its own lock | Different keys stop waiting for each other: 4x faster on 8 cores | One lock for everything: 8 cores were 5x slower than 1 | 4.1, 4.3 |
+| 16 rather than 64 shards | With capacity 100, 64 shards hold 1 or 2 keys each, so eviction becomes almost random | 64 shards (a little faster in the benchmark) | 4.3 |
+| Hash with FNV-1a, no random seed | A key must land in the same shard on every start, or replay could evict differently | Go's `maphash`, which picks a new random seed each run | 4.1 |
+| Lock all shards in index order for a rewrite | A fixed order makes deadlock impossible | Any order | 4.1 |
+| Encode log records under the log's own lock | Many shards log at once; a shared buffer was a data race (1,297 found) | One shared scratch buffer | 4.2 |
+| Leave the log's single lock as is, for now | It is now the main wait point for writes, but splitting it adds real complexity | Per-shard log buffers merged at flush time | 4.3 |
+
 ## 1.1 Test baseline for the LRU cache
 
 Built:
@@ -874,3 +926,90 @@ Check questions:
 1. Why was the shared scratch buffer safe in 3.2 but a data race in 4.2?
 2. Why is it enough that each key's records are in order, when records of different keys interleave freely?
 3. How would you safely change the shard count of a server that already has a log?
+
+## 4.3 Measure and profile
+
+Built:
+- `cache/sharded_bench_test.go`: `BenchmarkShardedGet` and `BenchmarkShardedMixed` with 1, 4, 16 and 64 shards.
+- `server/bench_test.go`: `BenchmarkServerPipelinedSet`, the whole server over TCP with 8 clients pipelining 16 `SET`s at a time, with the AOF off and on.
+- `bench/phase-4.txt`: all raw results.
+- The crash test now fires 3 rewrites per round instead of 1 (see "Open question" below).
+- README: architecture, a "One lock became sixteen" section, and an updated "What's next".
+
+### 1. The cache alone (`go test -bench Sharded`, operations per second)
+
+| Shards | 1 core | 8 cores |
+|--------|--------|---------|
+| 1 | 17.4M Get/s | 3.4M Get/s |
+| 4 | 17.8M | 7.1M |
+| 16 | 18.1M | 14.2M |
+| 64 | 16.8M | 17.6M |
+
+What it means:
+- With one lock, 8 cores are 5 times *slower* than 1 core: they spend their time waiting for each other.
+- More shards, less waiting: 16 shards on 8 cores are 4 times faster than one lock.
+- Still not 8 times faster than one core: two cores sometimes want the same shard, and the CPU still has to move lock data between cores.
+
+Why 16 shards (the decision):
+- 64 shards were a bit faster here, but the server's default capacity is 100 keys.
+- With 64 shards, each shard holds 1 or 2 keys, and "evict the oldest key of this shard" becomes close to evicting a random key. 16 shards hold 6 or 7 keys each.
+- Speed vs eviction quality: 16 is the balance. With a much bigger capacity, more shards would make sense.
+
+A cost spotted on the way: even one shard is slower than the old cache on one core (57 ns vs 45 ns per `Get`). That is the hash and the extra layer, about 12 ns per operation. It does not matter at 8 cores, where waiting dominates, but it is real.
+
+### 2. The whole server, before vs after (`redis-benchmark`, 50 clients, requests per second)
+
+| Test | Phase 3 (1 lock) | Phase 4 (16 shards) | Change |
+|------|------------------|---------------------|--------|
+| SET, no pipelining | 79k | 81k | none |
+| SET, `-P 16`, AOF off | 792k | 952k | +20% |
+| GET, `-P 16`, AOF off | 811k | 909k | +12% |
+| SET, `-P 16`, AOF `everysec` | 521k | 536k | +3% |
+| GET, `-P 16`, AOF `everysec` | 845k | 946k | +12% |
+
+What it means:
+- Without pipelining nothing changes: each client waits for a network round trip per request, so the cache was never the slow part.
+- With pipelining the cache matters more, and sharding gives +12% to +20%. Far less than the 4x above, because each request also costs network system calls, parsing and writing replies, and `redis-benchmark` itself shares the same 8 cores. Speeding up one part only speeds up the whole by that part's share (Amdahl's law).
+- With the AOF on, writes barely improve (+3%). Part 3 shows why.
+
+### 3. The profile: where do writers wait now?
+
+Go can record how long goroutines wait for each lock (`go test -mutexprofile`, read with `go tool pprof -top`). The server benchmark, 8 clients pipelining `SET`s:
+
+| | Throughput | Total lock waiting |
+|---|---|---|
+| AOF off | 1,090 ns per SET (about 917k/s) | 2.2 s |
+| AOF on | 1,668 ns per SET (about 600k/s) | 17.9 s |
+
+How to read it:
+- With the AOF on, 78% of the waiting showed up at the shard locks and 19% at the AOF's lock. At first sight the shards are still the problem.
+- But a log record is added to the AOF *while the shard lock is held* (it must be, to keep each key's records in order). So a writer waiting for the AOF's lock keeps its shard locked, and other writers then queue at that shard.
+- The test: turn the AOF off. If the shards were the problem, the waiting would stay. Instead it dropped 8 times (17.9 s to 2.2 s).
+- Conclusion: every write, in any shard, must pass through the AOF's one lock. That lock is the new bottleneck for writes.
+
+Decision: leave it for now.
+- A fix exists: one log buffer per shard, merged when the log is flushed. But it changes how ordering works and adds real complexity.
+- 600k durable writes per second, with full crash safety, is a reasonable place to stop in a learning project. It is recorded in the README's "What's next".
+
+### Open question: fewer kills mid-rewrite
+
+- In 3.5, 28 of 60 crash-test kills landed mid-rewrite. After sharding, only 0 to 2 per policy, over three runs. So it was not chance.
+- A measurement under write load: `BGREWRITEAOF` takes about 110 ms with 16 shards vs about 80 ms with one lock. So the rewrite did not get shorter.
+- Unconfirmed guess: more of the time goes to collecting all 16 shard locks *before* the temp file exists, and a kill only counts as "mid-rewrite" while the temp file exists.
+- Crash safety itself was never affected; every round passed. Only the test's coverage of that window dropped.
+- Simple fix for the test: fire 3 rewrites per round instead of 1. Next run: 18 of 60 kills mid-rewrite, all passing.
+
+Verified:
+- `go vet`, `gofmt` and `go test -race ./...` are clean, crash test included.
+- All benchmarks ran on AC power, with nothing else running during measurement.
+
+Check questions:
+1. Why does a single lock make 8 cores slower than 1 core?
+2. Why did the 4x cache gain become only +12% to +20% for the whole server?
+3. The profile blamed the shard locks, yet the real bottleneck was the AOF's lock. How did one experiment tell them apart?
+
+## Phase 4 summary
+
+- The cache is split into 16 shards with independent locks. On 8 cores, reads are 4 times faster than with one lock, and the whole server gains up to 20% with pipelining.
+- Durability still holds: the replay property test, the concurrent replay test and the crash test all pass on shards. A data race that only existed with shards (the shared log buffer) was found by writing the tests first.
+- The next bottleneck is known and measured: the append-only log's single lock, for writes. It was left in place on purpose, to keep the design simple.

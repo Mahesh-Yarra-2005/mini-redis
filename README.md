@@ -39,11 +39,11 @@ the next redeploy.
 <img width="2720" height="2224" alt="miniredis_floorplan" src="https://github.com/user-attachments/assets/985ede4c-f650-486f-9bd3-fd08a48f313b" />
 
 One process, one main goroutine accepting connections, and one goroutine per connected
-client. Every client goroutine shares the same LRU cache instance (hash map + doubly
-linked list), protected by a mutex so concurrent reads/writes stay safe without blocking
-unrelated clients for longer than a single operation. On shutdown, the cache's state is
-saved to `dump.txt`; on startup, that file is loaded back in before the server starts
-accepting clients again.
+client. The keys are split across 16 shards; each shard is its own LRU cache (hash map +
+doubly linked list) with its own mutex, so clients working on keys in different shards never
+wait for each other. Every change is appended to `appendonly.aof` before the client gets its
+reply, and on startup that log is replayed before the server accepts clients again. (The
+diagram above shows the original single-cache design.)
 
 ## Features
 
@@ -51,7 +51,8 @@ accepting clients again.
 - Speaks RESP, Redis's wire protocol — values can contain spaces, newlines or binary data,
   pipelined commands are handled correctly, and plain inline commands still work from `nc`
 - Multiple clients at once, each handled by its own goroutine
-- Thread-safe cache access using mutexes (no race conditions under concurrent load)
+- Thread-safe cache access: 16 independently locked shards, so unrelated keys don't block
+  each other (no race conditions under concurrent load)
 - A proper LRU cache — O(1) get/put/delete, backed by a hash map + doubly linked list,
   not just a plain map with no eviction
 - Key expiry — keys can be given a time to live; expired keys are removed when accessed and
@@ -157,8 +158,25 @@ The moment multiple goroutines can touch the same cache at the same time, you ge
 conditions — two clients could corrupt the underlying map/list if they write to it
 simultaneously. The cache is guarded by a single `RWMutex`, so all reads/writes to it are
 safe. The tradeoff: it's one lock for the whole cache, not per-key, so two clients touching
-completely unrelated keys still briefly block each other. Splitting the keyspace into
-independently locked shards would be the natural next step for heavier concurrent load.
+completely unrelated keys still briefly block each other.
+
+**One lock became sixteen.**
+Measurements showed the single lock was a real problem: with 8 cores busy, the cache did about
+3.4 million reads per second, five times fewer than with one core, because the cores spent
+their time fighting over the lock. A read can't take a shared read-lock in an LRU cache,
+because every read moves the key to the front of the list, which is a write.
+
+So the keys are now split across 16 shards by a hash of the key, and each shard has its own
+lock. On 8 cores that gives about 14 million reads per second, four times more. Each shard
+evicts its own least recently used key, so eviction is "nearly LRU" rather than exact. 16
+shards rather than more because the default capacity is only 100 keys: with 64 shards each
+shard would hold one or two keys, and eviction would become almost random.
+
+End to end the gain is smaller (up to +20% with pipelining) because the cache is only part of
+each request's cost. With the append-only log on, writes barely improve: every write, in any
+shard, still has to take the log's single lock, which a profile showed is now the main place
+where writers wait. Splitting the log would be the next step; it is left for later to keep
+the design simple.
 
 **Persistence — snapshot, append-only log, and compaction.**
 There were two real options here: log every write forever (AOF), or periodically save just
@@ -216,8 +234,8 @@ Keys without a TTL pay almost nothing: the clock is only read for keys that have
 
 Things I know are missing, in rough order of priority:
 
-- **Sharded locking** — split the keyspace across multiple locks instead of one global
-  mutex, so unrelated keys stop blocking each other
+- **Split the append-only log's lock** — writes in different shards still meet at the log's
+  single lock, now the main bottleneck for writes when persistence is on
 - **Persistent storage on deploy** — attach a volume (or move to a VM) so data survives
   a redeploy, not just a local restart
 
