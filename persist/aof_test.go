@@ -219,3 +219,24 @@ func TestRunSyncEvery(t *testing.T) {
 		t.Fatal("RunSyncEvery did not return after cancel")
 	}
 }
+
+// AppendWith encodes straight into the log buffer under its lock:
+// concurrent callers need no shared scratch space
+func TestAppendWithConcurrent(t *testing.T) {
+	f := &countingFile{}
+	a := persist.NewAOF(f, 0)
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 100 {
+				a.AppendWith(func(b []byte) []byte { return append(b, "0123456789"...) })
+			}
+		}()
+	}
+	wg.Wait()
+	if got := a.End(); got != 20*100*10 {
+		t.Errorf("End = %d; want %d", got, 20*100*10)
+	}
+}

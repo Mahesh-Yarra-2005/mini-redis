@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,11 +20,26 @@ import (
 // newAOFServer starts a server logging to dir/appendonly.aof
 func newAOFServer(t *testing.T, path string, capacity int, clk *fakeClock) *server.Server {
 	t.Helper()
-	s := server.New(cache.NewLRUCache(capacity, cache.WithClock(clk.Now)))
+	return startAOF(t, path, cache.NewLRUCache(capacity, cache.WithClock(clk.Now)))
+}
+
+func startAOF(t *testing.T, path string, store server.Store) *server.Server {
+	t.Helper()
+	s := server.New(store)
 	if err := s.EnableAOF(path); err != nil {
 		t.Fatalf("EnableAOF: %v", err)
 	}
 	return s
+}
+
+// stores to run persistence tests against: same capacity semantics
+// on every restart, so replay can be compared exactly
+var storeKinds = []struct {
+	name string
+	make func(clk *fakeClock) server.Store
+}{
+	{"single", func(clk *fakeClock) server.Store { return cache.NewLRUCache(4, cache.WithClock(clk.Now)) }},
+	{"sharded", func(clk *fakeClock) server.Store { return cache.NewSharded(8, 4, cache.WithClock(clk.Now)) }},
 }
 
 // state = live keys -> value + expiry, read without touching anything
@@ -47,13 +63,19 @@ func fileSize(t *testing.T, path string) int64 {
 // The key test: random history, then restart after random downtime.
 // Replayed state must equal the original's state at that moment.
 func TestAOFReplayEquivalence(t *testing.T) {
-	keys := []string{"a", "b", "c", "d", "e", "f"}
+	for _, kind := range storeKinds {
+		t.Run(kind.name, func(t *testing.T) { replayEquivalence(t, kind.make) })
+	}
+}
+
+func replayEquivalence(t *testing.T, makeStore func(*fakeClock) server.Store) {
+	keys := []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"}
 	for seed := uint64(0); seed < 200; seed++ {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			r := rand.New(rand.NewPCG(seed, 7))
 			path := filepath.Join(t.TempDir(), "appendonly.aof")
 			clk := &fakeClock{t: time.UnixMilli(1_700_000_000_000)}
-			orig := newAOFServer(t, path, 4, clk)
+			orig := startAOF(t, path, makeStore(clk))
 
 			for i := 0; i < 300; i++ {
 				k := keys[r.IntN(len(keys))]
@@ -95,7 +117,7 @@ func TestAOFReplayEquivalence(t *testing.T) {
 
 			clk.Advance(time.Duration(r.IntN(5000)) * time.Millisecond) // downtime
 			want := state(orig)
-			replayed := newAOFServer(t, path, 4, clk)
+			replayed := startAOF(t, path, makeStore(clk))
 			if got := state(replayed); !reflect.DeepEqual(got, want) {
 				t.Fatalf("replayed state differs\n got %+v\nwant %+v", got, want)
 			}
@@ -307,5 +329,50 @@ func TestAOFWriteBeforeReply(t *testing.T) {
 		if got, _ := os.ReadFile(path); string(got) != string(want) {
 			t.Fatalf("after reply %d, AOF has %d bytes; want %d", i, len(got), len(want))
 		}
+	}
+}
+
+// many writers, many shards, evictions and TTLs at once: shards log in
+// parallel, so per-key order is all that holds the log together
+func TestAOFConcurrentShardedReplay(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "appendonly.aof")
+	clk := &fakeClock{t: time.UnixMilli(1_700_000_000_000)}
+	mk := func() server.Store { return cache.NewSharded(40, 8, cache.WithClock(clk.Now)) }
+	s := startAOF(t, path, mk())
+
+	var wg sync.WaitGroup
+	for w := 0; w < 16; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := rand.New(rand.NewPCG(uint64(w), 3))
+			for i := 0; i < 1000; i++ {
+				k := fmt.Sprint("k", r.IntN(120)) // > 40: evictions
+				v := fmt.Sprint(w, ":", i)
+				switch r.IntN(6) {
+				case 0:
+					s.Execute([]string{"DEL", k})
+				case 1:
+					s.Execute([]string{"SET", k, v, "PX", fmt.Sprint(1 + r.IntN(50))})
+				case 2:
+					s.Execute([]string{"EXPIRE", k, fmt.Sprint(r.IntN(3) - 1)})
+				case 3:
+					s.Execute([]string{"PERSIST", k})
+				default:
+					s.Execute([]string{"SET", k, v})
+				}
+				if i%100 == 0 {
+					clk.Advance(10 * time.Millisecond)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	want := state(s)
+	if err := s.CloseAOF(); err != nil {
+		t.Fatal(err)
+	}
+	if got := state(startAOF(t, path, mk())); !reflect.DeepEqual(got, want) {
+		t.Errorf("sharded replay differs\n got %+v\nwant %+v", got, want)
 	}
 }

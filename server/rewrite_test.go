@@ -64,9 +64,16 @@ func TestBGRewriteAOFErrors(t *testing.T) {
 
 // writers and repeated rewrites at once: nothing lost or reordered
 func TestBGRewriteAOFConcurrentWrites(t *testing.T) {
+	for _, shards := range []int{1, 8} {
+		t.Run(fmt.Sprint(shards, "shards"), func(t *testing.T) { rewriteConcurrent(t, shards) })
+	}
+}
+
+func rewriteConcurrent(t *testing.T, shards int) {
 	path := filepath.Join(t.TempDir(), "appendonly.aof")
 	clk := &fakeClock{t: time.UnixMilli(1_700_000_000_000)}
-	s := newAOFServer(t, path, 50, clk)
+	mk := func() server.Store { return cache.NewSharded(50, shards, cache.WithClock(clk.Now)) }
+	s := startAOF(t, path, mk())
 
 	var wg sync.WaitGroup
 	for w := 0; w < 8; w++ {
@@ -113,7 +120,7 @@ func TestBGRewriteAOFConcurrentWrites(t *testing.T) {
 	if err := s.CloseAOF(); err != nil {
 		t.Fatal(err)
 	}
-	got := newAOFServer(t, path, 50, clk)
+	got := startAOF(t, path, mk())
 	if !reflect.DeepEqual(state(got), want) {
 		t.Errorf("replay after concurrent rewrites differs\n got %+v\nwant %+v", state(got), want)
 	}
