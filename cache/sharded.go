@@ -70,6 +70,20 @@ func (s *Sharded) ExpireTime(key string) (time.Time, bool) {
 // Now is the shared clock (every shard got the same option).
 func (s *Sharded) Now() time.Time { return s.shards[0].Now() }
 
+// KeyCount returns the total number of keys across all shards.
+func (s *Sharded) KeyCount() int {
+	total := 0
+	for _, sh := range s.shards {
+		total += sh.KeyCount()
+	}
+	return total
+}
+
+// ShardCount returns the number of shards.
+func (s *Sharded) ShardCount() int {
+	return len(s.shards)
+}
+
 // Entries copies live keys shard by shard: each key consistent, not
 // one global instant. LRU order kept within each shard.
 func (s *Sharded) Entries() []Entry {

@@ -30,6 +30,7 @@ type Store interface {
 	SetLogger(fn func(cache.Change))
 	DeleteExpired(sample int) (deleted, sampled int)
 	Now() time.Time
+	KeyCount() int
 }
 
 // Server holds state shared by all clients.
@@ -37,6 +38,9 @@ type Store interface {
 type Server struct {
 	cache        Store
 	snapshotFile string // "" = SAVE disabled
+	port         string
+
+	metrics Metrics
 
 	aof     *persist.AOF // nil = no append-only log
 	aofPath string
@@ -60,9 +64,15 @@ func WithSnapshotFile(path string) Option {
 	return func(s *Server) { s.snapshotFile = path }
 }
 
+// WithPort sets the server's reported port.
+func WithPort(port string) Option {
+	return func(s *Server) { s.port = port }
+}
+
 func New(c Store, opts ...Option) *Server {
 	s := &Server{
 		cache:     c,
+		metrics:   newMetrics(),
 		listeners: make(map[net.Listener]struct{}),
 		conns:     make(map[net.Conn]struct{}),
 		fatal: func(err error) {
@@ -154,6 +164,7 @@ func (s *Server) Execute(args []string) resp.Reply {
 	if len(args) == 0 {
 		return resp.Error("ERR empty command")
 	}
+	s.metrics.totalCommands.Add(1)
 
 	switch strings.ToUpper(args[0]) {
 	case "PING":
@@ -173,8 +184,10 @@ func (s *Server) Execute(args []string) resp.Reply {
 			return wrongArgs(args[0])
 		}
 		if value, exists := s.cache.Get(args[1]); exists {
+			s.metrics.keyspaceHits.Add(1)
 			return resp.BulkString(value)
 		}
+		s.metrics.keyspaceMisses.Add(1)
 		return resp.NullBulk{}
 
 	case "DEL":
@@ -208,6 +221,12 @@ func (s *Server) Execute(args []string) resp.Reply {
 			return wrongArgs(args[0])
 		}
 		return boolReply(s.cache.Persist(args[1]))
+
+	case "INFO":
+		return s.info(args)
+
+	case "STATS":
+		return s.info([]string{"INFO", "stats"})
 
 	default:
 		return resp.Error(fmt.Sprintf("ERR unknown command '%s'", args[0]))

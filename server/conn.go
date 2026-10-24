@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 
 	"mini-redis/resp"
 )
@@ -18,6 +19,9 @@ func (s *Server) Serve(ln net.Listener) error {
 		return net.ErrClosed
 	}
 	s.listeners[ln] = struct{}{}
+	if addr, ok := ln.Addr().(*net.TCPAddr); ok && s.port == "" {
+		s.port = strconv.Itoa(addr.Port)
+	}
 	s.mu.Unlock()
 
 	for {
@@ -34,6 +38,8 @@ func (s *Server) Serve(ln net.Listener) error {
 			conn.Close() // accepted as Shutdown began
 			continue
 		}
+		s.metrics.totalConnections.Add(1)
+		s.metrics.activeClients.Add(1)
 		fmt.Println("TS : Client connected..")
 		go s.serveClient(conn)
 	}
@@ -74,6 +80,7 @@ func (s *Server) serveClient(conn net.Conn) {
 		delete(s.conns, conn)
 		s.mu.Unlock()
 		s.clients.Done()
+		s.metrics.activeClients.Add(-1)
 	}()
 	r := resp.NewReader(conn)
 	w := bufio.NewWriter(conn)

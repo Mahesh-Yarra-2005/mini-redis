@@ -361,3 +361,10 @@ func (c *LRUCache) entriesLocked() []Entry {
 func (c *LRUCache) Now() time.Time {
 	return c.now()
 }
+
+// KeyCount returns the number of keys stored in this cache.
+func (c *LRUCache) KeyCount() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.size
+}
