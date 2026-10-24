@@ -1,0 +1,17 @@
+services:
+  mini-redis:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: mini-redis
+    ports:
+      - "8080:8080"
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+    environment:
+      - TZ=UTC
+
+volumes:
+  redis_data:
+    name: mini_redis_data
