@@ -1,2 +1,9 @@
 dump.txt
 .DS_Store
+*.test
+plans/
+PLAN.md
+NOTES.md
+Mini_redis_plans_learn/
+CLAUDE.md
+_backup_notes_and_plans/
