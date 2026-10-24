@@ -9,7 +9,8 @@ send commands in RESP (Redis's own wire protocol), and it talks back — same id
 thing, just built from first principles instead of using a library.
 
 It supports `PING`, `SET`, `GET`, `DEL`, and key expiry: `SET ... EX/PX/EXAT/PXAT`, `EXPIRE`,
-`PEXPIRE`, `TTL`, `PTTL` and `PERSIST`, plus `SAVE` and `BGREWRITEAOF` for persistence. Multiple clients can connect and use it at the same
+`PEXPIRE`, `TTL`, `PTTL` and `PERSIST`, plus `SAVE` and `BGREWRITEAOF` for persistence, and `INFO` / `STATS`
+for real-time metrics. Multiple clients can connect and use it at the same
 time. Under the hood, it's a real LRU cache (not just a plain map), so old keys
 get evicted once it's full — and if the server restarts, it remembers what was in the cache
 before it shut down.
@@ -57,23 +58,39 @@ diagram above shows the original single-cache design.)
   not just a plain map with no eviction
 - Key expiry — keys can be given a time to live; expired keys are removed when accessed and
   by a background sweeper, and TTLs survive a restart
-- Graceful shutdown — catches Ctrl+C / SIGTERM / SIGHUP, saves a snapshot before exiting
+- Graceful shutdown — catches Ctrl+C / SIGTERM / SIGHUP, flushes the log before exiting
 - Persistence — every write is logged before it is acknowledged, so state survives a crash,
   not just a clean restart; the log can be compacted with `BGREWRITEAOF`
-- Clean package structure — cache logic (`cache`) and command handling (`server`) live in
-  separate Go packages; `main.go` only wires them together
-- Unit, concurrency and end-to-end tests, run with the race detector (`go test -race ./...`),
+- Observability — `INFO` and `STATS` return live server metrics (clients, command count, hit/miss ratios, AOF size, uptime) in standard Redis format
+- Containerized — multi-stage `Dockerfile` producing a secure, non-root, ~7.5MB image with volume support (`/data`) and graceful `STOPSIGNAL SIGTERM` handling
+- Automated CI — GitHub Actions pipeline runs `gofmt`, `go vet`, static compilation, and `go test -race` on every commit
+- Clean package structure — cache logic (`cache`), network/command handling (`server`), persistence (`persist`), and wire protocol (`resp`) live in separate packages
+- Thorough testing — unit, invariant, and fuzz tests run with the race detector (`go test -race ./...`),
   plus a crash test that kills the real server with `kill -9` mid-write 60 times and checks
-  that no acknowledged write was lost (about 75 seconds; skipped with `go test -short ./...`)
+  that no acknowledged write was lost (skipped with `go test -short ./...`)
 
 ## Running it locally
 
-Clone the repo and run the server:
+### Option A: Direct with Go
 
 ```bash
 git clone https://github.com/Mahesh-Yarra-2005/mini-redis.git
 cd mini-redis
 go run .
+```
+
+### Option B: With Docker Compose (Persistent Storage)
+
+```bash
+docker compose up -d
+```
+
+This starts MiniRedis on port `8080` with a persistent Docker volume mounted to `/data`. All keys and write logs survive container restarts and upgrades.
+
+To stop cleanly:
+
+```bash
+docker compose down
 ```
 
 You should see:
@@ -136,14 +153,55 @@ PING
 SET name mahesh
 GET name
 DEL name
+INFO
+STATS
 ```
 
 The Go client prints replies the way `redis-cli` does (`OK`, `"mahesh"`, `(integer) 1`,
 `(nil)`). With `nc` you see the raw RESP replies instead, such as `+OK` or `$6` followed by
 `mahesh`.
 
-Press `Ctrl+C` on the server to shut it down — it'll save a snapshot (`dump.txt`) automatically,
-so the next time you run it, your data comes back.
+### Monitoring & Metrics (`INFO`)
+
+MiniRedis reports its internal health in standard Redis format:
+
+```bash
+redis-cli -p 8080 INFO
+```
+
+Output:
+```text
+# Server
+redis_version:mini-redis-1.0
+process_id:48123
+uptime_in_seconds:3600
+uptime_in_days:0
+tcp_port:8080
+
+# Clients
+connected_clients:1
+total_connections_received:12
+
+# Stats
+total_commands_processed:1540
+keyspace_hits:1200
+keyspace_misses:45
+keyspace_hit_ratio:0.96
+
+# Persistence
+aof_enabled:1
+aof_fsync:everysec
+aof_current_size:20480
+
+# Keyspace
+keys:100
+shards:16
+```
+
+You can also filter by section (`INFO server`, `INFO stats`, `INFO keyspace`, `INFO persistence`).
+
+Press `Ctrl+C` on the server to shut it down — it'll cleanly flush and close the log,
+so the next time you run it, all your data comes back.
 
 ## Design decisions
 
@@ -207,11 +265,11 @@ So the project now does what Redis does and combines the two ideas:
 A crash test kills the real server with `kill -9` 60 times while clients are writing (and
 sometimes while the log is being compacted) and checks that every acknowledged write survived.
 
-**Ephemeral storage on the current cloud deployment.**
-Persistence is fully implemented and verified locally — restart the server, your data comes
-back. On the current hosting (Railway), the container's filesystem doesn't survive a
-redeploy, so the data files reset each time new code ships. Attaching a persistent volume (or
-moving to a VM-based host) would close this gap for a production deployment.
+**Persistent storage on container deployment.**
+Persistence is fully implemented and verified locally and in Docker. The container declares
+a persistent volume at `/data` (`VOLUME ["/data"]`). In Docker Compose or cloud platforms
+(Railway, Fly.io, Render), attaching a persistent volume to `/data` ensures the `appendonly.aof`
+log survives container restarts, redeployments, and updates.
 
 **Key expiry — lazy plus active, as in Redis.**
 Each key stores the absolute moment it expires, not "seconds remaining", so a snapshot can be
@@ -230,14 +288,13 @@ same workload in under a second.
 
 Keys without a TTL pay almost nothing: the clock is only read for keys that have an expiry.
 
-## What's next
-
-Things I know are missing, in rough order of priority:
+## What's next (Phase 6 Stretch Goals)
 
 - **Split the append-only log's lock** — writes in different shards still meet at the log's
   single lock, now the main bottleneck for writes when persistence is on
-- **Persistent storage on deploy** — attach a volume (or move to a VM) so data survives
-  a redeploy, not just a local restart
+- **Multi-part AOF** — eliminate the 9ms pause during log compaction (as introduced in Redis 7)
+- **Pub/Sub messaging** — support `SUBSCRIBE`, `PUBLISH`, and `PSUBSCRIBE`
+- **Replication** — master-replica replication over TCP sockets
 
   ## What I learned
 
