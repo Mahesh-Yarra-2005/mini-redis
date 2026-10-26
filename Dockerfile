@@ -1,13 +1,10 @@
 # Stage 1: Build static binary
-FROM golang:alpine AS builder
+FROM golang:1.26-alpine AS builder
 
 WORKDIR /app
 
-# Copy module definition
+# Copy module definition and source code (zero external dependencies)
 COPY go.mod ./
-RUN go mod download
-
-# Copy source code
 COPY . .
 
 # Compile static binary with optimizations and stripped debug symbols

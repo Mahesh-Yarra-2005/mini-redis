@@ -58,9 +58,13 @@ func TestInfoSections(t *testing.T) {
 		avoidHeader string
 	}{
 		{"server", "# Server", "# Stats"},
+		{"SERVER", "# Server", "# Stats"}, // case-insensitivity
+		{"clients", "# Clients", "# Server"},
 		{"stats", "# Stats", "# Server"},
+		{"StAtS", "# Stats", "# Server"}, // mixed-case
 		{"keyspace", "# Keyspace", "# Clients"},
 		{"persistence", "# Persistence", "# Server"},
+		{"default", "# Server", ""}, // default alias for all
 	}
 
 	for _, tc := range cases {
@@ -73,9 +77,37 @@ func TestInfoSections(t *testing.T) {
 		if !strings.Contains(out, tc.wantHeading) {
 			t.Errorf("INFO %s missing heading %q", tc.section, tc.wantHeading)
 		}
-		if strings.Contains(out, tc.avoidHeader) {
+		if tc.avoidHeader != "" && strings.Contains(out, tc.avoidHeader) {
 			t.Errorf("INFO %s should not contain %q", tc.section, tc.avoidHeader)
 		}
+	}
+}
+
+func TestInfoUnknownSection(t *testing.T) {
+	c := cache.NewLRUCache(10)
+	s := server.New(c)
+
+	reply := s.Execute([]string{"INFO", "nonexistent_section"})
+	bulk, ok := reply.(resp.BulkString)
+	if !ok {
+		t.Fatalf("expected resp.BulkString for unknown section, got %T", reply)
+	}
+	if string(bulk) != "" {
+		t.Fatalf("expected empty string for unknown section, got %q", string(bulk))
+	}
+}
+
+func TestWithPortOption(t *testing.T) {
+	c := cache.NewLRUCache(10)
+	s := server.New(c, server.WithPort("9999"))
+
+	reply := s.Execute([]string{"INFO", "server"})
+	bulk, ok := reply.(resp.BulkString)
+	if !ok {
+		t.Fatalf("expected resp.BulkString, got %T", reply)
+	}
+	if !strings.Contains(string(bulk), "tcp_port:9999") {
+		t.Fatalf("expected tcp_port:9999 in INFO server, got:\n%s", string(bulk))
 	}
 }
 

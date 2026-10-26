@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -42,7 +43,7 @@ func main() {
 
 	snapshotFile := filepath.Join(*dir, snapshotName)
 	cacheObj := cache.NewSharded(*capacity, cache.DefaultShards)
-	srv := server.New(cacheObj, server.WithSnapshotFile(snapshotFile), server.WithFsync(fsync))
+	srv := server.New(cacheObj, server.WithSnapshotFile(snapshotFile), server.WithFsync(fsync), server.WithPort(strconv.Itoa(*port)))
 
 	// half-written temp files from a crash mid-save
 	if err := persist.RemoveTemp(*dir, snapshotName); err != nil {

@@ -31,8 +31,7 @@ GET name
 DEL name
 ```
 
-The live deployment still runs the earlier plain-text version; it will be updated to RESP on
-the next redeploy.
+The live deployment will be updated with the containerized RESP version and persistent volume on the next redeploy.
 
 
 ## Architecture
@@ -296,7 +295,7 @@ Keys without a TTL pay almost nothing: the clock is only read for keys that have
 - **Pub/Sub messaging** — support `SUBSCRIBE`, `PUBLISH`, and `PSUBSCRIBE`
 - **Replication** — master-replica replication over TCP sockets
 
-  ## What I learned
+## What I learned
 
 **Concepts I already knew, and got to actually apply for the first time:**
 - LRU cache design (hash map + doubly linked list) — knew it from DSA practice, this was

@@ -19,7 +19,7 @@ func (s *Server) Serve(ln net.Listener) error {
 		return net.ErrClosed
 	}
 	s.listeners[ln] = struct{}{}
-	if addr, ok := ln.Addr().(*net.TCPAddr); ok && s.port == "" {
+	if addr, ok := ln.Addr().(*net.TCPAddr); ok && (s.port == "" || s.port == "0") {
 		s.port = strconv.Itoa(addr.Port)
 	}
 	s.mu.Unlock()

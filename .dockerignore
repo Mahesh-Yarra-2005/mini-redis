@@ -11,3 +11,7 @@ NOTES.md
 CLAUDE.md
 bench
 *.test
+.github
+README.md
+ROADMAP.md
+crash_test.go
