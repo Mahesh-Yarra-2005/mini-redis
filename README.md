@@ -36,14 +36,111 @@ The live deployment will be updated with the containerized RESP version and pers
 
 ## Architecture
 
-<img width="2720" height="2224" alt="miniredis_floorplan" src="https://github.com/user-attachments/assets/985ede4c-f650-486f-9bd3-fd08a48f313b" />
+```mermaid
+flowchart TD
+    subgraph Clients["Clients & Network Ingress"]
+        C1["redis-cli"]
+        C2["Go / Python / Node SDK"]
+        C3["Raw TCP Client (nc)"]
+    end
 
-One process, one main goroutine accepting connections, and one goroutine per connected
-client. The keys are split across 16 shards; each shard is its own LRU cache (hash map +
-doubly linked list) with its own mutex, so clients working on keys in different shards never
-wait for each other. Every change is appended to `appendonly.aof` before the client gets its
-reply, and on startup that log is replayed before the server accepts clients again. (The
-diagram above shows the original single-cache design.)
+    subgraph Server["MiniRedis Server Process"]
+        direction TD
+
+        subgraph Ingress["1. Network & Protocol Layer"]
+            Listener["TCP Listener (:8080)<br/>Main Accept Loop"]
+            Goroutine["Client Goroutines<br/>(One per connection)"]
+            RESP["RESP Protocol Parser<br/>(Buffered I/O & Pipelining)"]
+            AuthCheck{"Auth Guard<br/>Constant-Time Compare"}
+            Metrics["Metrics Engine<br/>Lock-Free Atomics (INFO/STATS)"]
+        end
+
+        subgraph ShardingEngine["2. 16-Way Sharded Cache Engine"]
+            Router["FNV-1a Hash Router<br/>shard = fnv1a(key) % 16"]
+
+            subgraph Shard0Box["Shard 0"]
+                Lock0["sync.Mutex"]
+                Map0["Hash Map (O(1) Lookup)"]
+                List0["LRU Doubly Linked List"]
+            end
+
+            subgraph ShardMidBox["Shard 1 .. Shard 14"]
+                MidDesc["14 Independent Shards<br/>(Isolated Locks & LRU State)"]
+            end
+
+            subgraph Shard15Box["Shard 15"]
+                Lock15["sync.Mutex"]
+                Map15["Hash Map (O(1) Lookup)"]
+                List15["LRU Doubly Linked List"]
+            end
+        end
+
+        subgraph Workers["3. Background Services"]
+            Sweeper["Active Sweeper (10Hz)<br/>Deterministic Cursor TTL Purge"]
+            FsyncWorker["AOF Fsync Worker<br/>1-sec Group Commit"]
+            Compactor["BGREWRITEAOF Worker<br/>Atomic Snapshot Replay"]
+        end
+    end
+
+    subgraph StorageBox["4. Durable Storage (Docker Volume /data)"]
+        AOF[("appendonly.aof<br/>Write-Ahead Log")]
+        TmpAOF[("appendonly.aof.tmp<br/>Compaction Temp")]
+    end
+
+    %% Client traffic
+    C1 --> Listener
+    C2 --> Listener
+    C3 --> Listener
+    Listener -->|"Accept & Spawn"| Goroutine
+    Goroutine --> RESP
+    RESP --> AuthCheck
+    RESP -.->|"Record Command / Hit"| Metrics
+
+    %% Auth & Routing
+    AuthCheck -->|"Pre-Auth Block (-NOAUTH)"| Goroutine
+    AuthCheck -->|"Authorized Command"| Router
+
+    %% Cache Distribution
+    Router -->|"hash % 16 == 0"| Lock0
+    Router -->|"hash % 16 == 1..14"| MidDesc
+    Router -->|"hash % 16 == 15"| Lock15
+    Lock0 --- Map0 --- List0
+    Lock15 --- Map15 --- List15
+
+    %% Expiry
+    Sweeper -.->|"Active Cursor Scan & Purge"| ShardingEngine
+
+    %% Persistence & WAL
+    Goroutine -->|"Append Record (SET / DEL)"| FsyncWorker
+    FsyncWorker -->|"Flush & fsync (always / everysec)"| AOF
+    Compactor -.->|"Consistent Snapshot"| ShardingEngine
+    Compactor -->|"Stream Canonical State"| TmpAOF
+    TmpAOF -.->|"fsync + POSIX Rename"| AOF
+```
+
+MiniRedis is engineered as a high-concurrency, durable in-memory storage engine composed of four decoupled subsystems:
+
+1. **Network & Protocol Ingress**:
+   - **Per-Client Goroutines**: Connections are accepted in a non-blocking loop and handed off to dedicated goroutines, allowing thousands of concurrent client connections without head-of-line network blocking.
+   - **Zero-Dependency RESP Engine**: Custom streaming parser (`resp.Reader`) and serializer (`resp.Writer`) handling bulk strings, binary payloads, error types, inline commands, and command pipelining.
+   - **Constant-Time Auth Gate**: Protects cloud deployments with password authentication (`AUTH`), verified using `crypto/subtle.ConstantTimeCompare` to eliminate timing attack vectors. Pre-auth requests only allow `PING` and `AUTH`.
+   - **Lock-Free Observability**: Atomic counters (`sync/atomic`) track active connections, total commands, keyspace hits/misses, and auth failures on the hot path without lock overhead (`INFO` / `STATS`).
+
+2. **16-Way Sharded Cache Core (LRU)**:
+   - **FNV-1a Key Partitioning**: Keys are distributed across 16 independent shards using 64-bit FNV-1a hashing (`hash(key) % 16`).
+   - **Lock Striping**: Each shard manages its own `sync.Mutex`, eliminating the single global lock bottleneck and scaling read throughput to ~14 million ops/sec across 8 CPU cores.
+   - **True $O(1)$ LRU Eviction**: Each shard pairs a Go hash map with an intrusive doubly-linked list (`head` and `tail` pointers). When shard capacity is reached, the least-recently used tail node is evicted in $O(1)$ time.
+
+3. **Hybrid Expiry Engine (Lazy + Active Sweeper)**:
+   - **Absolute Timestamps (`PXAT`)**: Expiries are stored as millisecond unix timestamps, guaranteeing TTL accuracy across restarts and AOF replays without clock drift.
+   - **Lazy Deletion**: Commands verify expiration during key access (`GET`, `SET`, `DEL`), purging expired keys on-the-fly.
+   - **Active Cursor Sweeper**: A background goroutine ticking at 10Hz (every 100ms) runs deterministic cursor scans across shard node lists, sampling TTL keys and executing $O(1)$ swap-delete purges so unaccessed dead keys never leak memory.
+
+4. **Durability & Atomic Compaction (WAL)**:
+   - **Write-Ahead Log (`appendonly.aof`)**: Every mutating operation (`SET`, `DEL`) appends canonical state before acknowledging the client.
+   - **Configurable Fsync**: Supports `always` (immediate sync), `everysec` (1-second background group commit with up to 24x SSD throughput improvement), and `no` (OS-managed flushing).
+   - **Atomic Compaction (`BGREWRITEAOF`)**: Reads consistent shard snapshots into a temporary file (`appendonly.aof.tmp`), forces a complete disk fsync, and performs an atomic POSIX rename over `appendonly.aof` with directory fsync to eliminate torn-state corruptions during crashes.
+   - **Automatic Torn-Tail Recovery**: On startup replay, gracefully recovers from un-fsynced partial trailing records while strictly aborting on internal log corruption.
 
 ## Features
 
