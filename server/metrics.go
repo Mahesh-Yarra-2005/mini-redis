@@ -17,6 +17,7 @@ type Metrics struct {
 	totalCommands    atomic.Uint64
 	keyspaceHits     atomic.Uint64
 	keyspaceMisses   atomic.Uint64
+	authFailures     atomic.Uint64
 	startTime        time.Time
 }
 
@@ -79,6 +80,7 @@ func (s *Server) info(args []string) resp.Reply {
 		sb.WriteString(fmt.Sprintf("keyspace_hits:%d\r\n", hits))
 		sb.WriteString(fmt.Sprintf("keyspace_misses:%d\r\n", misses))
 		sb.WriteString(fmt.Sprintf("keyspace_hit_ratio:%.2f\r\n", hitRatio))
+		sb.WriteString(fmt.Sprintf("auth_failures:%d\r\n", s.metrics.authFailures.Load()))
 		sb.WriteString("\r\n")
 	}
 

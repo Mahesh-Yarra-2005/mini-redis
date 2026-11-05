@@ -27,7 +27,13 @@ func main() {
 	capacity := flag.Int("capacity", 100, "max keys before LRU eviction")
 	appendOnly := flag.Bool("appendonly", true, "log every write to appendonly.aof")
 	appendFsync := flag.String("appendfsync", "everysec", "when to fsync the log: always, everysec or no")
+	requirePass := flag.String("requirepass", "", "password required from clients (or via MINIREDIS_PASSWORD)")
 	flag.Parse()
+
+	pass := *requirePass
+	if pass == "" {
+		pass = os.Getenv("MINIREDIS_PASSWORD")
+	}
 
 	fsync, err := server.ParseFsync(*appendFsync)
 	if err != nil {
@@ -43,7 +49,13 @@ func main() {
 
 	snapshotFile := filepath.Join(*dir, snapshotName)
 	cacheObj := cache.NewSharded(*capacity, cache.DefaultShards)
-	srv := server.New(cacheObj, server.WithSnapshotFile(snapshotFile), server.WithFsync(fsync), server.WithPort(strconv.Itoa(*port)))
+	srv := server.New(
+		cacheObj,
+		server.WithSnapshotFile(snapshotFile),
+		server.WithFsync(fsync),
+		server.WithPort(strconv.Itoa(*port)),
+		server.WithRequirePass(pass),
+	)
 
 	// half-written temp files from a crash mid-save
 	if err := persist.RemoveTemp(*dir, snapshotName); err != nil {

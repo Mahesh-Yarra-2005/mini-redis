@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/subtle"
 	"fmt"
 	"io"
 	"net"
@@ -39,6 +40,7 @@ type Server struct {
 	cache        Store
 	snapshotFile string // "" = SAVE disabled
 	port         string
+	requirePass  string // "" = auth disabled
 
 	metrics Metrics
 
@@ -67,6 +69,11 @@ func WithSnapshotFile(path string) Option {
 // WithPort sets the server's reported port.
 func WithPort(port string) Option {
 	return func(s *Server) { s.port = port }
+}
+
+// WithRequirePass sets password authentication. "" disables auth.
+func WithRequirePass(pass string) Option {
+	return func(s *Server) { s.requirePass = pass }
 }
 
 func New(c Store, opts ...Option) *Server {
@@ -227,6 +234,19 @@ func (s *Server) Execute(args []string) resp.Reply {
 
 	case "STATS":
 		return s.info([]string{"INFO", "stats"})
+
+	case "AUTH":
+		if s.requirePass == "" {
+			return resp.Error("ERR Client sent AUTH, but no password is set")
+		}
+		if len(args) != 2 {
+			return wrongArgs(args[0])
+		}
+		if subtle.ConstantTimeCompare([]byte(args[1]), []byte(s.requirePass)) == 1 {
+			return resp.SimpleString("OK")
+		}
+		s.metrics.authFailures.Add(1)
+		return resp.Error("ERR invalid password")
 
 	default:
 		return resp.Error(fmt.Sprintf("ERR unknown command '%s'", args[0]))

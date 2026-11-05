@@ -109,6 +109,7 @@ Flags (all optional):
 | `-capacity` | `100` | maximum number of keys before LRU eviction |
 | `-appendonly` | `true` | log every write to `appendonly.aof` and rebuild state from it at startup |
 | `-appendfsync` | `everysec` | when the log is forced to disk: `always`, `everysec` or `no` |
+| `-requirepass` | `""` | password required from clients (can also be set via `MINIREDIS_PASSWORD`) |
 
 With `-appendonly` (the default), every change is appended to `appendonly.aof` before the
 client gets its reply, so a crash of the server process loses no acknowledged write. On
@@ -155,6 +156,29 @@ DEL name
 INFO
 STATS
 ```
+
+### Password Authentication (`AUTH`)
+
+When running on the cloud (e.g. Azure VM) or exposed environments, you can protect your instance with a password:
+
+```bash
+# Pass via flag
+go run . -port 8080 -requirepass "mysecretpassword"
+
+# Or pass via environment variable
+MINIREDIS_PASSWORD="mysecretpassword" go run . -port 8080
+```
+
+When password protection is enabled:
+- `PING` is allowed pre-authentication.
+- All other commands return `-NOAUTH Authentication required.`.
+- Authenticate with `AUTH <password>`:
+  ```
+  redis-cli -p 8080 -a "mysecretpassword" PING
+  # Or interactively:
+  AUTH mysecretpassword
+  ```
+- When `-requirepass` is left empty (default), authentication is disabled so tests and local evaluation run with zero friction.
 
 The Go client prints replies the way `redis-cli` does (`OK`, `"mahesh"`, `(integer) 1`,
 `(nil)`). With `nc` you see the raw RESP replies instead, such as `+OK` or `$6` followed by

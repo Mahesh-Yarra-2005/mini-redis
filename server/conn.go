@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"strings"
 
 	"mini-redis/resp"
 )
@@ -73,6 +74,13 @@ func (s *Server) Shutdown() {
 	s.clients.Wait()
 }
 
+type clientConn struct {
+	conn          net.Conn
+	authenticated bool
+	r             *resp.Reader
+	w             *bufio.Writer
+}
+
 func (s *Server) serveClient(conn net.Conn) {
 	defer func() {
 		conn.Close()
@@ -82,31 +90,60 @@ func (s *Server) serveClient(conn net.Conn) {
 		s.clients.Done()
 		s.metrics.activeClients.Add(-1)
 	}()
-	r := resp.NewReader(conn)
-	w := bufio.NewWriter(conn)
+
+	client := &clientConn{
+		conn:          conn,
+		authenticated: (s.requirePass == ""),
+		r:             resp.NewReader(conn),
+		w:             bufio.NewWriter(conn),
+	}
 	var out []byte
 
 	for { // read and reply client until he is sending msgs
-		args, err := r.ReadCommand()
+		args, err := client.r.ReadCommand()
 		if err != nil {
 			// garbage in: tell client, then hang up, like Redis
 			if errors.Is(err, resp.ErrProtocol) {
-				w.Write(resp.Append(nil, resp.Error("ERR "+err.Error())))
-				w.Flush()
+				client.w.Write(resp.Append(nil, resp.Error("ERR "+err.Error())))
+				client.w.Flush()
 			}
 			// no read i.e the client is done with requesting
 			return
 		}
-		out = resp.Append(out[:0], s.Execute(args))
+
+		cmd := ""
+		if len(args) > 0 {
+			cmd = strings.ToUpper(args[0])
+		}
+
+		var reply resp.Reply
+		if !client.authenticated {
+			if cmd == "AUTH" {
+				reply = s.Execute(args)
+				if _, ok := reply.(resp.SimpleString); ok {
+					client.authenticated = true
+				}
+			} else if cmd == "PING" {
+				reply = s.Execute(args)
+			} else {
+				s.metrics.totalCommands.Add(1)
+				s.metrics.authFailures.Add(1)
+				reply = resp.Error("NOAUTH Authentication required.")
+			}
+		} else {
+			reply = s.Execute(args)
+		}
+
+		out = resp.Append(out[:0], reply)
 		// reply too big for buffer goes out now: log first
-		if len(out) > w.Available() {
+		if len(out) > client.w.Available() {
 			s.logBeforeReply()
 		}
-		w.Write(out)
+		client.w.Write(out)
 		// pipelined cmds waiting: batch replies, 1 write per batch
-		if r.Buffered() == 0 {
+		if client.r.Buffered() == 0 {
 			s.logBeforeReply() // one log write per batch too
-			if err := w.Flush(); err != nil {
+			if err := client.w.Flush(); err != nil {
 				return
 			}
 		}
