@@ -49,7 +49,7 @@ func (p *proc) output() string {
 // startServer runs the binary and waits for its "Listening on" line.
 func startServer(t *testing.T, bin, dir, policy string) *proc {
 	t.Helper()
-	cmd := exec.Command(bin, "-dir", dir, "-port", "0", "-capacity", "1000000", "-appendfsync", policy)
+	cmd := exec.Command(bin, "-dir", dir, "-port", "0", "-capacity", "1000000", "-appendfsync", policy, "-requirepass", "")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)

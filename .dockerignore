@@ -15,3 +15,6 @@ bench
 README.md
 ROADMAP.md
 crash_test.go
+docker-compose.yml
+*_test.go
+*/*_test.go

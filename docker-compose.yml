@@ -11,6 +11,7 @@ services:
     restart: unless-stopped
     environment:
       - TZ=UTC
+      - MINIREDIS_PASSWORD=${MINIREDIS_PASSWORD:-}
 
 volumes:
   redis_data:

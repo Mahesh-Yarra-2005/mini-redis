@@ -32,4 +32,4 @@ EXPOSE 8080
 STOPSIGNAL SIGTERM
 
 ENTRYPOINT ["/usr/local/bin/mini-redis"]
-CMD ["-dir", "/data", "-port", "8080", "-appendonly=true", "-appendfsync=everysec"]
+CMD ["-dir", "/data", "-port", "8080", "-appendonly", "-appendfsync", "everysec"]

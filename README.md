@@ -96,8 +96,9 @@ You should see:
 
 ```
 TS : Starting the Redis-lite
-TS : Snapshot loaded (if one existed)
+TS : AOF loaded, logging every write, fsync everysec
 TS : Listening on [::]:8080
+TS : Waiting for the client..
 ```
 
 Flags (all optional):
