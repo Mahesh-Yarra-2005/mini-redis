@@ -15,23 +15,13 @@ time. Under the hood, it's a real LRU cache (not just a plain map), so old keys
 get evicted once it's full — and if the server restarts, it remembers what was in the cache
 before it shut down.
 
-## Try it live
+## Deployment
 
-It's actually running right now — connect to it from your own terminal:
+MiniRedis is deployed on an Azure VM running the full containerized build (multi-stage Docker image, persistent `/data` volume, AOF enabled).
 
-```bash
-nc tramway.proxy.rlwy.net 35387
-```
-Then just start typing commands:
+> **Note:** The VM is currently paused to conserve Azure student credits. It can be restarted at any time — all data persists on the attached volume across stops and restarts.
 
-```
-PING
-SET name mahesh
-GET name
-DEL name
-```
-
-The live deployment will be updated with the containerized RESP version and persistent volume on the next redeploy.
+To run it yourself locally instead, see **[Running it locally](#running-it-locally)** below.
 
 
 ## Architecture
@@ -387,10 +377,10 @@ A crash test kills the real server with `kill -9` 60 times while clients are wri
 sometimes while the log is being compacted) and checks that every acknowledged write survived.
 
 **Persistent storage on container deployment.**
-Persistence is fully implemented and verified locally and in Docker. The container declares
-a persistent volume at `/data` (`VOLUME ["/data"]`). In Docker Compose or cloud platforms
-(Railway, Fly.io, Render), attaching a persistent volume to `/data` ensures the `appendonly.aof`
-log survives container restarts, redeployments, and updates.
+Persistence is fully implemented and verified locally, in Docker, and on Azure. The container
+declares a persistent volume at `/data` (`VOLUME ["/data"]`). Attaching a persistent volume
+to `/data` (via Docker Compose named volume or an Azure managed disk) ensures the
+`appendonly.aof` log survives container restarts, redeployments, and updates.
 
 **Key expiry — lazy plus active, as in Redis.**
 Each key stores the absolute moment it expires, not "seconds remaining", so a snapshot can be
@@ -436,5 +426,5 @@ Keys without a TTL pay almost nothing: the clock is only read for keys that have
 - Graceful shutdown using OS signals (`SIGINT` / `SIGTERM` / `SIGHUP`)
 - Designing snapshot-based persistence — figuring out *when* and *what* to save, not just
   writing to a file
-- Deploying a backend service — the PaaS model, TCP proxying, and the practical difference
-  between that and managing a VM directly
+- Deploying a backend service — containerising with Docker, running on an Azure VM, managing
+  persistent volumes, and securing public TCP access with password authentication
