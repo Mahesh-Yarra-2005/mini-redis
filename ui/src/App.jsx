@@ -1,181 +1,256 @@
-import { useEffect, useState, useCallback } from 'react'
+import { useRef, useState } from 'react'
+import { useServerStatus } from './hooks/useServerStatus.js'
+import { escapeWire, formatReplyValue } from './utils/format.js'
+import { tokenizeCommand, validateCommand } from './utils/tokenize.js'
 
 const API_BASE = (import.meta.env.VITE_API_BASE || '').replace(/\/$/, '')
+const CMD_TIMEOUT_MS = 10000
 
-function tokenizeCommand(input) {
-  const args = []
-  let current = ''
-  let quote = null
-  for (let i = 0; i < input.length; i++) {
-    const ch = input[i]
-    if (quote) {
-      if (ch === quote) {
-        quote = null
-      } else {
-        current += ch
-      }
-    } else if (ch === '"' || ch === "'") {
-      quote = ch
-    } else if (/\s/.test(ch)) {
-      if (current.length > 0) {
-        args.push(current)
-        current = ''
-      }
-    } else {
-      current += ch
-    }
-  }
-  if (current.length > 0) args.push(current)
-  return args
+const STATUS_LABEL = {
+  connected: 'Connected',
+  checking: 'Connecting...',
+  offline: 'Offline',
 }
 
-function escapeWire(wire) {
-  if (!wire) return ''
-  return wire.replace(/\r\n/g, '\\r\\n\n').trimEnd()
-}
-
-function formatReplyValue(reply, type) {
-  if (type === 'null_bulk' || reply === null) return '(nil)'
-  if (type === 'error') return `(error) ${reply}`
-  if (type === 'integer') return `(integer) ${reply}`
-  if (type === 'bulk_string') return `"${reply}"`
-  return String(reply)
+function mapHttpError(status, parsed) {
+  if (status === 429) return 'Rate limit hit, wait a moment'
+  if (status === 403) return parsed?.error || 'Command not allowed'
+  if (status === 502) return 'Backend unreachable'
+  const detail = parsed?.error ? `: ${parsed.error}` : ''
+  return `HTTP ${status}${detail}`
 }
 
 export default function App() {
-  const [health, setHealth] = useState({ status: 'checking', pool_size: 16 })
-  const [info, setInfo] = useState(null)
+  const { status, totalKeys, refreshKeyCount } = useServerStatus(API_BASE)
 
   const [setKey, setSetKey] = useState('greeting')
   const [setVal, setSetVal] = useState('hello-miniredis')
-  const [setTtl, setSetTtl] = useState('120')
+  const [setTtl, setSetTtl] = useState('')
   const [lookupKey, setLookupKey] = useState('greeting')
   const [rawInput, setRawInput] = useState('SET user:101 mahesh EX 60')
 
   const [busy, setBusy] = useState(false)
   const [lastResult, setLastResult] = useState(null)
   const [history, setHistory] = useState([])
+  const [copied, setCopied] = useState(false)
 
-  const fetchInfo = useCallback(async () => {
-    try {
-      const [hRes, iRes] = await Promise.all([
-        fetch(`${API_BASE}/health`),
-        fetch(`${API_BASE}/api/info`),
-      ])
-      if (hRes.ok) {
-        setHealth(await hRes.json())
-      } else {
-        setHealth({ status: 'offline' })
-      }
-      if (iRes.ok) {
-        setInfo(await iRes.json())
-      }
-    } catch {
-      setHealth({ status: 'offline' })
+  const [cmdHistory, setCmdHistory] = useState([])
+  const [historyCursor, setHistoryCursor] = useState(-1)
+  const draftInputRef = useRef('')
+  const nextIdRef = useRef(1)
+
+  function recordResult(entry, trackInConsoleHistory = false) {
+    const item = { ...entry, id: nextIdRef.current++ }
+    setLastResult(item)
+    setCopied(false)
+    setHistory((prev) => [item, ...prev].slice(0, 10))
+    if (trackInConsoleHistory && entry.cmd) {
+      setCmdHistory((prev) => [entry.cmd, ...prev].slice(0, 50))
+      setHistoryCursor(-1)
     }
-  }, [])
+  }
 
-  useEffect(() => {
-    fetchInfo()
-    const id = setInterval(fetchInfo, 3000)
-    return () => clearInterval(id)
-  }, [fetchInfo])
+  async function runArgs(args, trackInConsoleHistory = false) {
+    if (busy) return
+    const cmdText = args.join(' ')
 
-  async function runArgs(args) {
-    if (!args.length || busy) return
+    const validation = validateCommand(args)
+    if (validation.error) {
+      recordResult(
+        {
+          cmd: cmdText,
+          reply: validation.error,
+          type: 'error',
+          wire: '',
+          engineUs: null,
+          at: new Date().toLocaleTimeString(),
+        },
+        trackInConsoleHistory,
+      )
+      return
+    }
+
     setBusy(true)
-    const t0 = performance.now()
+    const controller = new AbortController()
+    const timeoutId = setTimeout(() => controller.abort(), CMD_TIMEOUT_MS)
+
     try {
       const res = await fetch(`${API_BASE}/api/cmd`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ args }),
+        signal: controller.signal,
       })
-      const rttMs = +(performance.now() - t0).toFixed(1)
-      const data = await res.json()
+
+      const rawText = await res.text()
+      let data = null
+      try {
+        data = rawText ? JSON.parse(rawText) : null
+      } catch {
+        data = null
+      }
+
       if (!res.ok) {
-        const errObj = {
-          cmd: args.join(' '),
-          reply: data.error || `HTTP ${res.status}`,
-          type: 'error',
-          wire: '',
-          engineUs: null,
-          rttMs,
-          at: new Date().toLocaleTimeString(),
-        }
-        setLastResult(errObj)
-        setHistory((prev) => [errObj, ...prev].slice(0, 10))
-      } else {
-        const okObj = {
-          cmd: args.join(' '),
+        const message = data
+          ? mapHttpError(res.status, data)
+          : res.status === 502
+            ? 'Backend unreachable'
+            : res.status === 429
+              ? 'Rate limit hit, wait a moment'
+              : `HTTP ${res.status}: Unexpected non-JSON response`
+
+        recordResult(
+          {
+            cmd: cmdText,
+            reply: message,
+            type: 'error',
+            wire: '',
+            engineUs: null,
+            at: new Date().toLocaleTimeString(),
+          },
+          trackInConsoleHistory,
+        )
+        return
+      }
+
+      if (!data) {
+        recordResult(
+          {
+            cmd: cmdText,
+            reply: 'Invalid JSON response from server',
+            type: 'error',
+            wire: '',
+            engineUs: null,
+            at: new Date().toLocaleTimeString(),
+          },
+          trackInConsoleHistory,
+        )
+        return
+      }
+
+      recordResult(
+        {
+          cmd: cmdText,
           reply: data.reply,
           type: data.type,
           wire: data.wire,
           engineUs: data.engine_us,
-          rttMs,
           at: new Date().toLocaleTimeString(),
-        }
-        setLastResult(okObj)
-        setHistory((prev) => [okObj, ...prev].slice(0, 10))
-        fetchInfo()
-      }
+        },
+        trackInConsoleHistory,
+      )
+      refreshKeyCount()
     } catch (err) {
-      setLastResult({
-        cmd: args.join(' '),
-        reply: err.message || 'Network error',
-        type: 'error',
-        wire: '',
-        engineUs: null,
-        rttMs: +(performance.now() - t0).toFixed(1),
-        at: new Date().toLocaleTimeString(),
-      })
+      const msg =
+        err.name === 'AbortError'
+          ? 'Request timed out after 10s'
+          : err.message || 'Network error'
+      recordResult(
+        {
+          cmd: cmdText,
+          reply: msg,
+          type: 'error',
+          wire: '',
+          engineUs: null,
+          at: new Date().toLocaleTimeString(),
+        },
+        trackInConsoleHistory,
+      )
     } finally {
+      clearTimeout(timeoutId)
       setBusy(false)
     }
   }
 
   function handleSetSubmit(e) {
     e.preventDefault()
-    if (!setKey.trim()) return
-    const args = ['SET', setKey.trim(), setVal]
-    const ttlNum = parseInt(setTtl, 10)
-    if (!Number.isNaN(ttlNum) && ttlNum > 0) {
-      args.push('EX', String(ttlNum))
+    const key = setKey.trim()
+    if (!key) return
+
+    const args = ['SET', key, setVal]
+    const ttlTrimmed = setTtl.trim()
+    if (/^\d+$/.test(ttlTrimmed) && Number(ttlTrimmed) > 0) {
+      args.push('EX', String(Number(ttlTrimmed)))
     }
-    setLookupKey(setKey.trim())
+
+    if (lookupKey.trim() === '') {
+      setLookupKey(key)
+    }
     runArgs(args)
   }
 
   function handleRawSubmit(e) {
     e.preventDefault()
-    const args = tokenizeCommand(rawInput.trim())
-    if (args.length) runArgs(args)
+    const trimmed = rawInput.trim()
+    if (!trimmed) return
+
+    const { args, error } = tokenizeCommand(trimmed)
+    if (error) {
+      recordResult({
+        cmd: trimmed,
+        reply: error,
+        type: 'error',
+        wire: '',
+        engineUs: null,
+        at: new Date().toLocaleTimeString(),
+      })
+      return
+    }
+    if (args.length) {
+      runArgs(args, true)
+    }
   }
 
-  const stats = info?.sections?.Stats || {}
-  const keyspace = info?.sections?.Keyspace || {}
-  const persist = info?.sections?.Persistence || {}
-  const server = info?.sections?.Server || {}
+  function handleRawKeyDown(e) {
+    if (cmdHistory.length === 0) return
+
+    if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      if (historyCursor === -1) {
+        draftInputRef.current = rawInput
+      }
+      const nextIdx = Math.min(historyCursor + 1, cmdHistory.length - 1)
+      setHistoryCursor(nextIdx)
+      setRawInput(cmdHistory[nextIdx])
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      if (historyCursor <= 0) {
+        setHistoryCursor(-1)
+        setRawInput(draftInputRef.current)
+      } else {
+        const nextIdx = historyCursor - 1
+        setHistoryCursor(nextIdx)
+        setRawInput(cmdHistory[nextIdx])
+      }
+    }
+  }
+
+  async function handleCopyWire() {
+    if (!lastResult?.wire || !navigator.clipboard) return
+    try {
+      await navigator.clipboard.writeText(lastResult.wire)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1500)
+    } catch {
+      setCopied(false)
+    }
+  }
+
+  const trimmedLookup = lookupKey.trim()
 
   return (
     <div className="page">
       <header className="topbar">
         <div className="brand">
-          <span className="logo-dot" />
-          <div>
-            <h1>MiniRedis Playground</h1>
-            <p className="subtitle">
-              16-Shard Go LRU Cache &bull; AOF Persistence &bull; Co-located HTTP/2 Gateway
-            </p>
-          </div>
+          <span className="logo-dot" aria-hidden="true" />
+          <h1>MiniRedis Playground</h1>
         </div>
         <div className="topbar-right">
-          <span className={`pill ${health.status === 'ok' ? 'pill-ok' : 'pill-bad'}`}>
-            {health.status === 'ok'
-              ? `Connected (Pool: ${health.pool_size})`
-              : health.status === 'checking'
-                ? 'Connecting...'
-                : 'Offline'}
+          <span
+            role="status"
+            className={`pill ${status === 'connected' ? 'pill-ok' : 'pill-bad'}`}
+          >
+            {STATUS_LABEL[status] || 'Offline'}
           </span>
           <a
             className="gh-link"
@@ -183,38 +258,16 @@ export default function App() {
             target="_blank"
             rel="noreferrer"
           >
-            GitHub &nearr;
+            GitHub ↗
           </a>
         </div>
       </header>
 
-      <section className="metrics-grid">
+      <section className="metrics-grid" aria-label="Server metrics">
         <div className="metric-card">
           <span className="metric-label">Total Keys</span>
-          <span className="metric-value">{keyspace.keys ?? '—'}</span>
-          <span className="metric-sub">{keyspace.shards ?? 16} LRU shards</span>
-        </div>
-        <div className="metric-card">
-          <span className="metric-label">Commands Processed</span>
-          <span className="metric-value">{stats.total_commands_processed ?? '—'}</span>
-          <span className="metric-sub">Hit ratio: {stats.keyspace_hit_ratio ?? '—'}</span>
-        </div>
-        <div className="metric-card">
-          <span className="metric-label">Persistence</span>
           <span className="metric-value">
-            {persist.aof_enabled === '1' ? `AOF (${persist.aof_fsync})` : 'Snapshot'}
-          </span>
-          <span className="metric-sub">
-            {persist.aof_current_size ? `${persist.aof_current_size} bytes` : 'appendonly.aof'}
-          </span>
-        </div>
-        <div className="metric-card">
-          <span className="metric-label">Server Uptime</span>
-          <span className="metric-value">
-            {server.uptime_in_seconds ? `${server.uptime_in_seconds}s` : '—'}
-          </span>
-          <span className="metric-sub">
-            {info ? `INFO engine: ${info.engine_us} µs` : 'Waiting...'}
+            {totalKeys !== null && totalKeys !== undefined ? totalKeys : '—'}
           </span>
         </div>
       </section>
@@ -225,44 +278,50 @@ export default function App() {
 
           <form className="card-form" onSubmit={handleSetSubmit}>
             <div className="form-row">
-              <label>
+              <label htmlFor="set-key">
                 Key
                 <input
+                  id="set-key"
                   value={setKey}
                   onChange={(e) => setSetKey(e.target.value)}
                   placeholder="user:101"
-                  maxLength={256}
                 />
               </label>
-              <label>
+              <label htmlFor="set-val">
                 Value
                 <input
+                  id="set-val"
                   value={setVal}
                   onChange={(e) => setSetVal(e.target.value)}
                   placeholder="mahesh"
-                  maxLength={512}
                 />
               </label>
-              <label className="ttl-field">
+              <label htmlFor="set-ttl" className="ttl-field">
                 TTL (s)
                 <input
+                  id="set-ttl"
                   type="number"
-                  min="0"
+                  min="1"
                   value={setTtl}
                   onChange={(e) => setSetTtl(e.target.value)}
-                  placeholder="optional"
+                  placeholder="no expiry"
                 />
               </label>
             </div>
-            <button className="btn btn-primary" type="submit" disabled={busy}>
-              SET Key
+            <button
+              className="btn btn-primary"
+              type="submit"
+              disabled={busy || !setKey.trim()}
+            >
+              {busy ? 'Running...' : 'SET Key'}
             </button>
           </form>
 
           <div className="card-form">
-            <label>
+            <label htmlFor="lookup-key">
               Target Key (GET / TTL / DEL)
               <input
+                id="lookup-key"
                 value={lookupKey}
                 onChange={(e) => setLookupKey(e.target.value)}
                 placeholder="greeting"
@@ -272,24 +331,24 @@ export default function App() {
               <button
                 className="btn"
                 type="button"
-                disabled={busy}
-                onClick={() => runArgs(['GET', lookupKey.trim()])}
+                disabled={busy || !trimmedLookup}
+                onClick={() => runArgs(['GET', trimmedLookup])}
               >
                 GET
               </button>
               <button
                 className="btn"
                 type="button"
-                disabled={busy}
-                onClick={() => runArgs(['TTL', lookupKey.trim()])}
+                disabled={busy || !trimmedLookup}
+                onClick={() => runArgs(['TTL', trimmedLookup])}
               >
                 TTL
               </button>
               <button
                 className="btn btn-danger"
                 type="button"
-                disabled={busy}
-                onClick={() => runArgs(['DEL', lookupKey.trim()])}
+                disabled={busy || !trimmedLookup}
+                onClick={() => runArgs(['DEL', trimmedLookup])}
               >
                 DEL
               </button>
@@ -306,14 +365,26 @@ export default function App() {
 
           <h2>Raw Command Console</h2>
           <form className="raw-form" onSubmit={handleRawSubmit}>
+            <label htmlFor="raw-console" className="sr-only">
+              Raw Redis command
+            </label>
             <input
+              id="raw-console"
               className="mono-input"
               value={rawInput}
-              onChange={(e) => setRawInput(e.target.value)}
+              onChange={(e) => {
+                setRawInput(e.target.value)
+                setHistoryCursor(-1)
+              }}
+              onKeyDown={handleRawKeyDown}
               placeholder='SET mykey "hello world" EX 30'
             />
-            <button className="btn btn-primary" type="submit" disabled={busy}>
-              Run
+            <button
+              className="btn btn-primary"
+              type="submit"
+              disabled={busy || !rawInput.trim()}
+            >
+              {busy ? 'Running...' : 'Run'}
             </button>
           </form>
           <div className="chips">
@@ -330,7 +401,7 @@ export default function App() {
           </div>
         </section>
 
-        <section className="panel">
+        <section className="panel" aria-live="polite">
           <h2>Execution &amp; RESP Inspector</h2>
 
           {lastResult ? (
@@ -341,10 +412,6 @@ export default function App() {
                   <span className="latency-num">
                     {lastResult.engineUs !== null ? `${lastResult.engineUs} µs` : '—'}
                   </span>
-                </div>
-                <div className="latency-box">
-                  <span className="latency-label">Browser Network RTT</span>
-                  <span className="latency-num">{lastResult.rttMs} ms</span>
                 </div>
               </div>
 
@@ -362,6 +429,13 @@ export default function App() {
                 <div className="output-block">
                   <div className="output-header">
                     <span>RESP Wire Protocol Sent</span>
+                    <button
+                      type="button"
+                      className="btn-copy"
+                      onClick={handleCopyWire}
+                    >
+                      {copied ? 'Copied' : 'Copy'}
+                    </button>
                   </div>
                   <pre className="wire-text">{escapeWire(lastResult.wire)}</pre>
                 </div>
@@ -379,14 +453,20 @@ export default function App() {
             {history.length === 0 ? (
               <p className="muted">No commands executed yet.</p>
             ) : (
-              history.map((h, i) => (
-                <div key={i} className="history-item">
+              history.map((h) => (
+                <button
+                  key={h.id}
+                  type="button"
+                  className="history-item"
+                  onClick={() => setRawInput(h.cmd)}
+                  title="Load command into console"
+                >
                   <code>{h.cmd}</code>
                   <span className="history-meta">
                     {h.engineUs !== null ? `${h.engineUs} µs` : 'err'} &rarr;{' '}
                     {formatReplyValue(h.reply, h.type)}
                   </span>
-                </div>
+                </button>
               ))
             )}
           </div>
