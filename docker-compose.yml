@@ -4,15 +4,52 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: mini-redis
+    command: ["-dir", "/data", "-port", "8080", "-capacity", "1000", "-appendonly", "-appendfsync", "everysec"]
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
       - redis_data:/data
     restart: unless-stopped
+    mem_limit: 256m
     environment:
       - TZ=UTC
       - MINIREDIS_PASSWORD=${MINIREDIS_PASSWORD:-}
 
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile.gateway
+    container_name: mini-redis-gateway
+    depends_on:
+      - mini-redis
+    restart: unless-stopped
+    mem_limit: 64m
+    environment:
+      - MINIREDIS_ADDR=mini-redis:8080
+      - MINIREDIS_PASSWORD=${MINIREDIS_PASSWORD:-}
+      - GATEWAY_ADDR=:8081
+      - GATEWAY_POOL_SIZE=16
+      - CORS_ORIGIN=${CORS_ORIGIN:-}
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: mini-redis-caddy
+    depends_on:
+      - gateway
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+    mem_limit: 128m
+    environment:
+      - GATEWAY_DOMAIN=${GATEWAY_DOMAIN:-104-208-101-160.sslip.io}
+
 volumes:
   redis_data:
     name: mini_redis_data
+  caddy_data:
+  caddy_config:

@@ -3,6 +3,10 @@
 .DS_Store
 dump.txt
 appendonly.aof
+*.pem
+*.key
+.env
+.env.*
 _backup_notes_and_plans
 Mini_redis_plans_learn
 plans
@@ -16,5 +20,7 @@ README.md
 ROADMAP.md
 crash_test.go
 docker-compose.yml
+Caddyfile
+ui
 *_test.go
 */*_test.go

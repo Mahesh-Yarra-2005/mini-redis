@@ -1,0 +1,21 @@
+# Stage 1: Build static gateway binary
+FROM golang:1.26-alpine AS builder
+
+WORKDIR /app
+COPY go.mod ./
+COPY . .
+
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /bin/gateway ./cmd/gateway
+
+# Stage 2: Minimal runtime image
+FROM alpine:3.20
+
+RUN addgroup -S gateway && adduser -S gateway -G gateway
+
+COPY --from=builder /bin/gateway /usr/local/bin/gateway
+
+USER gateway:gateway
+EXPOSE 8081
+STOPSIGNAL SIGTERM
+
+ENTRYPOINT ["/usr/local/bin/gateway"]

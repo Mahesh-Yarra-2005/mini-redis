@@ -1,0 +1,4 @@
+{$GATEWAY_DOMAIN:104-208-101-160.sslip.io} {
+	encode gzip
+	reverse_proxy gateway:8081
+}
