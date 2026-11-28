@@ -242,7 +242,7 @@ export default function App() {
     <div className="page">
       <header className="topbar">
         <div className="brand">
-          <span className="logo-dot" aria-hidden="true" />
+          <img className="brand-logo" src="/logo.jpg" alt="MiniRedis logo" />
           <h1>MiniRedis Playground</h1>
         </div>
         <div className="topbar-right">
