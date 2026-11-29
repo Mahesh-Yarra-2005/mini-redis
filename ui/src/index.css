@@ -1,13 +1,13 @@
 :root {
-  --bg: #0b0f17;
-  --surface: #121826;
-  --surface-2: #192234;
-  --border: #263147;
-  --text: #e6edf7;
-  --muted: #8b9bb4;
-  --accent: #ef4444;
-  --accent-hover: #dc2626;
-  --green: #22c55e;
+  --bg: #FFFFFF;
+  --surface: #F8FAFF;
+  --surface-2: #EEF2FF;
+  --border: #DBEAFE;
+  --text: #1E293B;
+  --muted: #64748B;
+  --accent: #2563EB;
+  --accent-hover: #1D4ED8;
+  --green: #16A34A;
   --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
@@ -104,9 +104,9 @@ h2 {
 }
 
 .pill-bad {
-  color: #f87171;
-  background: rgba(239, 68, 68, 0.1);
-  border-color: rgba(239, 68, 68, 0.3);
+  color: #DC2626;
+  background: rgba(220, 38, 38, 0.08);
+  border-color: rgba(220, 38, 38, 0.3);
 }
 
 .gh-link {
@@ -256,8 +256,8 @@ input:focus {
 }
 
 .btn-danger {
-  color: #fca5a5;
-  border-color: rgba(239, 68, 68, 0.4);
+  color: #DC2626;
+  border-color: rgba(220, 38, 38, 0.35);
 }
 
 .raw-form {
@@ -365,11 +365,11 @@ pre {
 }
 
 .err-text {
-  color: #f87171;
+  color: #DC2626;
 }
 
 .wire-text {
-  color: #93c5fd;
+  color: #2563EB;
 }
 
 .empty-state {
