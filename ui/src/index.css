@@ -2,12 +2,20 @@
   --bg: #FFFFFF;
   --surface: #F8FAFF;
   --surface-2: #EEF2FF;
-  --border: #DBEAFE;
+  --chip-bg: #E2E8F0;
+  --border: #CBD5E1;
+  --border-strong: #94A3B8;
   --text: #1E293B;
-  --muted: #64748B;
+  --text-strong: #1E293B;
+  --text-label: #334155;
+  --text-muted: #475569;
+  --text-placeholder: #64748B;
+  --muted: #475569;
   --accent: #2563EB;
   --accent-hover: #1D4ED8;
-  --green: #16A34A;
+  --green: #15803D;
+  --pill-ok-text: #166534;
+  --pill-bad-text: #B91C1C;
   --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
@@ -78,9 +86,10 @@ h1 {
 h2 {
   margin: 0 0 0.85rem;
   font-size: 0.95rem;
+  font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.05em;
-  color: var(--muted);
+  color: var(--text-strong);
 }
 
 .topbar-right {
@@ -98,19 +107,20 @@ h2 {
 }
 
 .pill-ok {
-  color: var(--green);
-  background: rgba(34, 197, 94, 0.1);
-  border-color: rgba(34, 197, 94, 0.3);
+  color: var(--pill-ok-text);
+  background: rgba(22, 163, 74, 0.12);
+  border-color: rgba(22, 101, 52, 0.35);
 }
 
 .pill-bad {
-  color: #DC2626;
-  background: rgba(220, 38, 38, 0.08);
-  border-color: rgba(220, 38, 38, 0.3);
+  color: var(--pill-bad-text);
+  background: rgba(220, 38, 38, 0.1);
+  border-color: rgba(185, 28, 28, 0.35);
 }
 
 .gh-link {
-  color: var(--text);
+  color: var(--text-strong);
+  font-weight: 500;
   text-decoration: none;
   font-size: 0.85rem;
   padding: 0.35rem 0.75rem;
@@ -120,7 +130,7 @@ h2 {
 }
 
 .gh-link:hover {
-  border-color: var(--muted);
+  border-color: var(--border-strong);
 }
 
 .metrics-grid {
@@ -141,8 +151,9 @@ h2 {
 }
 
 .metric-label {
-  font-size: 0.75rem;
-  color: var(--muted);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--text-label);
   text-transform: uppercase;
   letter-spacing: 0.04em;
 }
@@ -199,8 +210,9 @@ label {
   display: flex;
   flex-direction: column;
   gap: 0.3rem;
-  font-size: 0.78rem;
-  color: var(--muted);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--text-label);
 }
 
 input {
@@ -212,6 +224,11 @@ input {
   color: var(--text);
   font-size: 0.9rem;
   font-family: var(--mono);
+}
+
+input::placeholder {
+  color: var(--text-placeholder);
+  opacity: 1;
 }
 
 input:focus {
@@ -237,7 +254,7 @@ input:focus {
 }
 
 .btn:hover:not(:disabled) {
-  border-color: var(--muted);
+  border-color: var(--border-strong);
 }
 
 .btn:disabled {
@@ -273,19 +290,21 @@ input:focus {
 }
 
 .chip {
-  background: var(--surface-2);
-  color: var(--muted);
+  background: var(--chip-bg);
+  color: var(--text-strong);
   border: 1px solid var(--border);
   border-radius: 6px;
-  padding: 0.25rem 0.55rem;
-  font-size: 0.75rem;
+  padding: 0.3rem 0.6rem;
+  font-size: 0.8125rem;
+  font-weight: 500;
   font-family: var(--mono);
   cursor: pointer;
 }
 
 .chip:hover {
-  color: var(--text);
-  border-color: var(--muted);
+  background: #CBD5E1;
+  color: var(--text-strong);
+  border-color: var(--border-strong);
 }
 
 .latency-row {
@@ -305,14 +324,16 @@ input:focus {
 }
 
 .latency-box.highlight {
-  border-color: rgba(34, 197, 94, 0.45);
-  background: rgba(34, 197, 94, 0.08);
+  border-color: rgba(22, 163, 74, 0.45);
+  background: rgba(22, 163, 74, 0.08);
 }
 
 .latency-label {
-  font-size: 0.72rem;
-  color: var(--muted);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--text-label);
   text-transform: uppercase;
+  letter-spacing: 0.04em;
 }
 
 .latency-num {
@@ -333,23 +354,25 @@ input:focus {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  font-size: 0.74rem;
-  color: var(--muted);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--text-muted);
   margin-bottom: 0.35rem;
 }
 
 .btn-copy {
   background: var(--surface-2);
-  color: var(--text);
+  color: var(--text-strong);
   border: 1px solid var(--border);
   border-radius: 5px;
   padding: 0.15rem 0.5rem;
-  font-size: 0.72rem;
+  font-size: 0.75rem;
+  font-weight: 500;
   cursor: pointer;
 }
 
 .btn-copy:hover {
-  border-color: var(--muted);
+  border-color: var(--border-strong);
 }
 
 pre {
@@ -374,10 +397,10 @@ pre {
 
 .empty-state {
   background: var(--surface-2);
-  border: 1px dashed var(--border);
+  border: 1px dashed var(--border-strong);
   border-radius: 10px;
   padding: 1.5rem;
-  color: var(--muted);
+  color: var(--text-muted);
   font-size: 0.9rem;
   text-align: center;
 }
@@ -417,12 +440,12 @@ pre {
 
 .history-meta {
   font-family: var(--mono);
-  color: var(--muted);
+  color: var(--text-muted);
   white-space: nowrap;
 }
 
 .muted {
-  color: var(--muted);
-  font-size: 0.85rem;
+  color: var(--text-muted);
+  font-size: 0.875rem;
   margin: 0;
 }
